@@ -55,6 +55,7 @@
     }
   },
   "commandPalette": {
+    "title": "Paleta de comandos",
     "placeholder": "Ir para skill, preset, projeto, ação…",
     "empty": "Nenhum resultado. Tente outra busca.",
     "skills": "Skills",
@@ -223,6 +224,14 @@
     "credentialsMigrated": "O token de acesso encontrado na URL do seu backup foi movido para o cofre de senhas do sistema e não aparece mais em nenhum arquivo.",
     "restoreSafetyPoint": "Seu estado anterior foi salvo como snapshot {{tag}} — você pode restaurá-lo pelo histórico a qualquer momento."
   },
+  "restoreDeploy": {
+    "title": "Implantar as skills restauradas?",
+    "description": "A restauração deixou as pastas dos seus agentes como estavam. Escolha as skills e os agentes onde adicioná-las; o que um agente já tem permanece como está. Você pode pular e implantar depois.",
+    "skillsLabel": "Skills a implantar",
+    "allSkills": "Todas as skills ({{count}})",
+    "preset": "Preset {{name}} ({{count}})",
+    "skip": "Pular"
+  },
   "firstRun": {
     "title": "Começar do zero ou restaurar de um backup?",
     "subtitle": "Sua biblioteca de skills está vazia. Se você já faz backup de skills em outra máquina, cole a URL do repositório de backup para trazer tudo para cá.",
@@ -357,12 +366,8 @@
     "agentCount": "{{count}} agentes",
     "ready": "Pronto",
     "standby": "Em espera",
-    "agentToggleEnabled": "{{agent}} ativado",
-    "agentToggleDisabled": "{{agent}} desativado",
     "agentToggleNotInstalled": "Não instalado",
     "agentToggleDisabledGlobally": "Desativado nas Configurações",
-    "agentTogglePendingSync": "Sincronização pendente",
-    "agentTogglePendingSyncHint": "Ativada neste preset, mas ainda não implantada neste agente. Clique para implantar.",
     "agentUnavailableCount": "{{count}} indisponíveis",
     "updateStatus": {
       "unknown": "Desconhecido",
@@ -413,6 +418,8 @@
       "clear": "Limpar filtro de origem",
       "unknownSource": "Sem classificação"
     },
+    "notePlaceholder": "Adicionar uma nota…",
+    "noteLocalOnly": "As notas ficam neste dispositivo e não entram no backup do Git.",
     "tags": {
       "filter": "Tags",
       "allTags": "Todas as Tags",
@@ -625,7 +632,7 @@
     "customAgent": "Personalizado",
     "addCustomAgent": "Novo Agente",
     "removeCustomAgent": "Remover agente personalizado",
-    "removeCustomAgentConfirm": "Remover o agente personalizado \"{{name}}\"? As skills sincronizadas serão desvinculadas.",
+    "removeCustomAgentConfirm": "Remover o agente personalizado \"{{name}}\"? As skills que já estão na pasta dele permanecem lá.",
     "agentName": "Nome do Agente",
     "agentKey": "Chave do Agente",
     "skillsPath": "Caminho das Skills",
@@ -841,6 +848,7 @@
     "remember": "Lembrar minha escolha da próxima vez"
   },
   "common": {
+    "noContentChanges": "Nenhuma alteração de conteúdo",
     "loading": "Carregando...",
     "error": "Algo deu errado",
     "requestFailed": "Falha na requisição",
@@ -1184,5 +1192,11 @@
     "gotIt": "Entendi",
     "fullChangelog": "Changelog completo",
     "close": "Fechar"
+  },
+  "editedCopy": {
+    "title": "Excluir a cópia editada do agente?",
+    "message": "A cópia desta skill no agente tem alterações que não estão na biblioteca. Remover a skill exclui a cópia e essas alterações. Para mantê-las, cancele e copie antes o que precisar da pasta abaixo.",
+    "confirm": "Excluir mesmo assim",
+    "kept": "{{path}} foi mantido: tem alterações que não estão na biblioteca. Remova essa skill separadamente para excluí-lo."
   }
 }

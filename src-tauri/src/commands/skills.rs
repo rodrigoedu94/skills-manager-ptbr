@@ -109,11 +109,15 @@ pub(crate) fn pending_removals_for(
     }
 
     let effective_new = staged.unwrap_or(library);
-    for target in store
+    let targets = store
         .get_targets_for_skill(&skill.id)
-        .map_err(AppError::db)?
-    {
-        if target.mode != "copy" {
+        .map_err(AppError::db)?;
+    // The copies the update will refresh (`resync_copy_targets`): a dormant
+    // agent's copy is left as it is, so its files are not at stake.
+    let live = scenario_service::live_records(store, &targets);
+    for target in targets {
+        if target.mode != "copy" || !live.contains(&(target.skill_id.clone(), target.tool.clone()))
+        {
             continue;
         }
         for path in
@@ -224,6 +228,8 @@ pub struct ManagedSkillDto {
     pub targets: Vec<TargetDto>,
     pub preset_ids: Vec<String>,
     pub tags: Vec<String>,
+    /// Local user-authored note, stored in skill_notes (never in SKILL.md).
+    pub note: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -370,10 +376,11 @@ pub async fn get_managed_skills(
         let skills = store.get_all_skills().map_err(AppError::db)?;
         let all_targets = store.get_all_targets().map_err(AppError::db)?;
         let tags_map = store.get_tags_map().map_err(AppError::db)?;
+        let notes_map = store.get_notes_map().map_err(AppError::db)?;
         let count = skills.len();
         let dtos: Vec<ManagedSkillDto> = skills
             .into_iter()
-            .map(|skill| managed_skill_to_dto(&store, skill, &all_targets, &tags_map))
+            .map(|skill| managed_skill_to_dto(&store, skill, &all_targets, &tags_map, &notes_map))
             .collect();
         let elapsed_ms = start.elapsed().as_millis();
         if should_log_first_or_slow(&GET_MANAGED_SKILLS_FIRST_CALL, elapsed_ms, 100) {
@@ -396,10 +403,11 @@ pub async fn get_skills_for_preset(
             .map_err(AppError::db)?;
         let all_targets = store.get_all_targets().map_err(AppError::db)?;
         let tags_map = store.get_tags_map().map_err(AppError::db)?;
+        let notes_map = store.get_notes_map().map_err(AppError::db)?;
 
         Ok(skills
             .into_iter()
-            .map(|skill| managed_skill_to_dto(&store, skill, &all_targets, &tags_map))
+            .map(|skill| managed_skill_to_dto(&store, skill, &all_targets, &tags_map, &notes_map))
             .collect())
     })
     .await?
@@ -1026,6 +1034,7 @@ pub fn delete_managed_skills_by_ids(
             }
 
             store.delete_skill(skill_id)?;
+            store.set_note_for_skill(skill_id, "")?;
             store.log_audit(
                 AuditDraft::new("remove")
                     .skill(skill_id.clone(), skill.name.clone())
@@ -2289,6 +2298,7 @@ fn managed_skill_to_dto(
     skill: SkillRecord,
     all_targets: &[SkillTargetRecord],
     tags_map: &std::collections::HashMap<String, Vec<String>>,
+    notes_map: &std::collections::HashMap<String, String>,
 ) -> ManagedSkillDto {
     let targets = all_targets
         .iter()
@@ -2306,6 +2316,7 @@ fn managed_skill_to_dto(
 
     let preset_ids = store.get_scenarios_for_skill(&skill.id).unwrap_or_default();
     let tags = tags_map.get(&skill.id).cloned().unwrap_or_default();
+    let note = notes_map.get(&skill.id).cloned().unwrap_or_default();
 
     // Prefer description from SKILL.md so the list view reflects edits made
     // directly on disk (file watcher emits a change event; this read serves
@@ -2338,6 +2349,7 @@ fn managed_skill_to_dto(
         targets,
         preset_ids,
         tags,
+        note,
     }
 }
 
@@ -2351,7 +2363,8 @@ pub fn managed_skill_by_id(
         .ok_or_else(|| AppError::not_found("Skill not found"))?;
     let all_targets = store.get_all_targets().map_err(AppError::db)?;
     let tags_map = store.get_tags_map().map_err(AppError::db)?;
-    Ok(managed_skill_to_dto(store, skill, &all_targets, &tags_map))
+    let notes_map = store.get_notes_map().map_err(AppError::db)?;
+    Ok(managed_skill_to_dto(store, skill, &all_targets, &tags_map, &notes_map))
 }
 
 /// Update an installed git-sourced skill.
@@ -3018,11 +3031,14 @@ pub fn reimport_local_skill_internal(
     }
 }
 
+/// Record an installed skill. With `add_to_preset` (only the CLI's
+/// `install --sync` / `--sync-preset`), also add it to that preset; the CLI
+/// deploys it afterwards and reports what landed.
 pub fn store_installed_skill_unlocked(
     store: &SkillStore,
     result: &installer::InstallResult,
     metadata: &InstallSourceMetadata,
-    active_scenario_id: Option<&str>,
+    add_to_preset: Option<&str>,
 ) -> Result<String, AppError> {
     let now = chrono::Utc::now().timestamp_millis();
     let central_path = result.central_path.to_string_lossy().to_string();
@@ -3047,20 +3063,12 @@ pub fn store_installed_skill_unlocked(
                 &metadata.update_status,
             )
             .map_err(AppError::db)?;
-        if let Some(scenario_id) = active_scenario_id {
+        if let Some(scenario_id) = add_to_preset {
             store
                 .add_skill_to_scenario(scenario_id, &existing.id)
                 .map_err(AppError::db)?;
         }
         sync_metadata::write_all_from_db_unlocked(store).map_err(AppError::db)?;
-
-        if let Some(scenario_id) = active_scenario_id {
-            if let Err(e) =
-                super::presets::sync_skill_to_active_preset(store, scenario_id, &existing.id)
-            {
-                log::warn!("Failed to sync reinstalled skill to preset: {e}");
-            }
-        }
 
         return Ok(existing.id);
     }
@@ -3090,18 +3098,12 @@ pub fn store_installed_skill_unlocked(
     };
 
     store.insert_skill(&record).map_err(AppError::db)?;
-    if let Some(scenario_id) = active_scenario_id {
+    if let Some(scenario_id) = add_to_preset {
         store
             .add_skill_to_scenario(scenario_id, &id)
             .map_err(AppError::db)?;
     }
     sync_metadata::write_all_from_db_unlocked(store).map_err(AppError::db)?;
-
-    if let Some(scenario_id) = active_scenario_id {
-        if let Err(e) = super::presets::sync_skill_to_active_preset(store, scenario_id, &id) {
-            log::warn!("Failed to sync newly installed skill to preset: {e}");
-        }
-    }
 
     Ok(id)
 }
@@ -3669,9 +3671,20 @@ pub fn resync_copy_targets(store: &SkillStore, skill_id: &str) -> Result<(), App
     let targets = store
         .get_targets_for_skill(skill_id)
         .map_err(AppError::db)?;
+    // A dormant record's agent was disabled, removed or pointed elsewhere:
+    // the copy stays as it is, edits included.
+    let live = scenario_service::live_records(store, &targets);
 
     for target in targets {
         if target.mode != "copy" {
+            continue;
+        }
+        if !live.contains(&(target.skill_id.clone(), target.tool.clone())) {
+            log::info!(
+                "Not updating {}: {} no longer reads it",
+                target.target_path,
+                target.tool
+            );
             continue;
         }
         // An update that changed no content leaves the copies alone.
@@ -3751,6 +3764,24 @@ pub fn set_skill_tags_internal(
         sync_metadata::ensure_skill_metadata_unlocked(store, skill_id)
     })
     .map_err(AppError::db)
+}
+
+/// Set a local user-authored note for a skill. The note lives only in
+/// `skill_notes` and is never written into SKILL.md, so git skill updates
+/// cannot overwrite it.
+#[tauri::command]
+pub async fn set_skill_note(
+    skill_id: String,
+    note: String,
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<(), AppError> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .set_note_for_skill(&skill_id, &note)
+            .map_err(AppError::db)
+    })
+    .await?
 }
 
 /// Globally rename a tag across all skills (used by the tag filter bar). If the
@@ -4055,6 +4086,14 @@ mod tests {
             .exists());
     }
 
+    fn point_agent_at(store: &SkillStore, key: &str, dir: &Path) {
+        crate::core::tool_service::set_custom_tool_paths(
+            store,
+            &HashMap::from([(key.to_string(), dir.to_string_lossy().to_string())]),
+        )
+        .unwrap();
+    }
+
     /// The whole point of the preflight: it must see the user's file in the
     /// library *and* the one in an agent's deployed copy, and say which is
     /// which — a bare filename does not tell anyone where to go and rescue it.
@@ -4068,8 +4107,10 @@ mod tests {
             .insert_skill(&sample_skill("skill-1", "ppt-master", &central))
             .unwrap();
 
-        // A copy-mode deployment the user has also written into.
+        // A copy-mode deployment the user has also written into, in the folder
+        // the agent reads (only those copies are refreshed by an update).
         let target_dir = repo._tmp.path().join("agent/ppt-master");
+        point_agent_at(&repo.store, "claude_code", &repo._tmp.path().join("agent"));
         fs::create_dir_all(&target_dir).unwrap();
         fs::write(target_dir.join("SKILL.md"), "x").unwrap();
         fs::write(target_dir.join("notes.md"), "notes in the agent copy").unwrap();
@@ -4109,6 +4150,43 @@ mod tests {
         );
     }
 
+    /// A disabled agent keeps its records now, and the update leaves its copy
+    /// alone (`resync_copy_targets`). A file only in that copy held the update
+    /// back for a removal that would never happen.
+    #[test]
+    fn a_disabled_agents_copy_does_not_hold_an_update_back() {
+        let repo = test_repo();
+        let central = write_skill_dir("stable");
+        repo.store
+            .insert_skill(&sample_skill("skill-1", "stable", &central))
+            .unwrap();
+        let target_dir = repo._tmp.path().join("agent/stable");
+        point_agent_at(&repo.store, "cursor", &repo._tmp.path().join("agent"));
+        crate::core::tool_service::set_disabled_tools(&repo.store, &["cursor".to_string()])
+            .unwrap();
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::write(target_dir.join("SKILL.md"), "x").unwrap();
+        fs::write(target_dir.join("mine.txt"), "only in the agent copy").unwrap();
+        repo.store
+            .insert_target(&SkillTargetRecord {
+                id: "t1".to_string(),
+                skill_id: "skill-1".to_string(),
+                tool: "cursor".to_string(),
+                target_path: target_dir.to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: None,
+            })
+            .unwrap();
+
+        let skill = repo.store.get_skill_by_id("skill-1").unwrap().unwrap();
+        let pending = pending_removals_for(&repo.store, &skill, None).unwrap();
+
+        assert!(pending.is_empty(), "{pending:?}");
+    }
+
     /// With no content change nothing is swapped, so the library keeps what it
     /// has — but the deployments are still rebuilt from it, which is its own way
     /// to lose a file.
@@ -4121,6 +4199,7 @@ mod tests {
             .unwrap();
 
         let target_dir = repo._tmp.path().join("agent/stable");
+        point_agent_at(&repo.store, "cursor", &repo._tmp.path().join("agent"));
         fs::create_dir_all(&target_dir).unwrap();
         fs::write(target_dir.join("SKILL.md"), "x").unwrap();
         fs::write(target_dir.join("mine.txt"), "only in the agent copy").unwrap();
