@@ -34,6 +34,7 @@ import { cn } from "../utils";
 import { useApp } from "../context/AppContext";
 import { useSkillViewMode } from "../hooks/useSkillViewMode";
 import { useMultiSelect } from "../hooks/useMultiSelect";
+import { useEditedCopyOffer } from "../hooks/useEditedCopyOffer";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { TagRenameDialog } from "../components/TagRenameDialog";
 import { SkillDetailPanel } from "../components/SkillDetailPanel";
@@ -44,13 +45,13 @@ import { SyncDots } from "../components/SyncDots";
 import { ToggleSwitch } from "../components/ToggleSwitch";
 import { CardActionMenu, type CardAction } from "../components/CardActionMenu";
 import { SkillTagEditor } from "../components/SkillTagEditor";
+import { SkillNoteEditor } from "../components/SkillNoteEditor";
 import * as api from "../lib/tauri";
 import { getTagColor, pruneStaleTagFilters, UNTAGGED_FILTER } from "../lib/skillTags";
 import type {
   ManagedSkill,
   ToolInfo,
   GitBackupStatus,
-  SkillToolToggle,
 } from "../lib/tauri";
 import { getErrorMessage } from "../lib/error";
 import { normalizeSkillSearch, skillSearchMatches } from "../lib/skillSearch";
@@ -60,6 +61,7 @@ import { channelsForSkills } from "../lib/skillChannels";
 import { ChannelPills } from "../components/ChannelPills";
 import { SourcePicker } from "../components/SourcePicker";
 import { TagFilterPills } from "../components/TagFilterPills";
+import { deployMissing } from "../lib/deployMissing";
 import {
   buildSourceGroups,
   getSkillSourceInfo,
@@ -153,7 +155,6 @@ export function MySkills() {
   const navigate = useNavigate();
   const {
     viewedPreset,
-    activePreset,
     tools,
     managedSkills: skills,
     refreshPresets,
@@ -196,15 +197,16 @@ export function MySkills() {
   const [checkingSkillId, setCheckingSkillId] = useState<string | null>(null);
   const [updatingSkillId, setUpdatingSkillId] = useState<string | null>(null);
   const [batchUpdating, setBatchUpdating] = useState(false);
-  const [toolToggles, setToolToggles] = useState<SkillToolToggle[] | null>(null);
-  const [togglingToolKey, setTogglingToolKey] = useState<string | null>(null);
   const [togglingTarget, setTogglingTarget] = useState<{ skillId: string; tool: string } | null>(null);
+  const { attempt: attemptRemoval, dialog: editedCopyDialog } = useEditedCopyOffer();
   const [gitStatus, setGitStatus] = useState<GitBackupStatus | null>(null);
   const [gitRemoteConfig, setGitRemoteConfig] = useState("");
   const [tagEditSkillId, setTagEditSkillId] = useState<string | null>(null);
   const [menuSkillId, setMenuSkillId] = useState<string | null>(null);
   const [skillToDelete, setSkillToDelete] = useState<ManagedSkill | null>(null);
   const [tagInput, setTagInput] = useState("");
+  const [noteEditSkillId, setNoteEditSkillId] = useState<string | null>(null);
+  const [noteInput, setNoteInput] = useState("");
 
   const [presetSkillOrder, setPresetSkillOrder] = useState<string[]>([]);
 
@@ -552,54 +554,6 @@ export function MySkills() {
     return () => window.clearTimeout(timer);
   }, [skills, refreshGitStatusLocal]);
 
-  useEffect(() => {
-    let cancelled = false;
-    const loadToggles = async () => {
-      if (!selectedSkill || !viewedPreset) {
-        setToolToggles(null);
-        return;
-      }
-      if (!selectedSkill.preset_ids.includes(viewedPreset.id)) {
-        setToolToggles(null);
-        return;
-      }
-      try {
-        const toggles = await api.getSkillToolToggles(selectedSkill.id, viewedPreset.id);
-        if (!cancelled) setToolToggles(toggles);
-      } catch {
-        if (!cancelled) setToolToggles(null);
-      }
-    };
-    loadToggles();
-    return () => {
-      cancelled = true;
-    };
-  }, [selectedSkill, viewedPreset]);
-
-  const handleToggleSkillTool = async (toolKey: string, enabled: boolean) => {
-    if (!selectedSkill || !viewedPreset) return;
-    setTogglingToolKey(toolKey);
-    try {
-      await api.setSkillToolToggle(selectedSkill.id, viewedPreset.id, toolKey, enabled);
-      const displayName = getToolDisplayName(toolKey, tools);
-      toast.success(
-        enabled
-          ? t("mySkills.agentToggleEnabled", { agent: displayName })
-          : t("mySkills.agentToggleDisabled", { agent: displayName })
-      );
-      const [, toggles] = await Promise.all([
-        refreshManagedSkills(),
-        api.getSkillToolToggles(selectedSkill.id, viewedPreset.id),
-      ]);
-      setToolToggles(toggles);
-    } catch (error: unknown) {
-      toast.error(getErrorMessage(error, t("common.error")));
-      await refreshManagedSkills();
-    } finally {
-      setTogglingToolKey(null);
-    }
-  };
-
   const handleToggleSkillTarget = useCallback(
     async (skill: ManagedSkill, toolKey: string, enabled: boolean) => {
       if (togglingTarget) return;
@@ -609,11 +563,16 @@ export function MySkills() {
         if (enabled) {
           await api.syncSkillToTool(skill.id, toolKey);
           toast.success(t("mySkills.targetInstalled", { name: skill.name, agent: displayName }));
+          await refreshManagedSkills();
         } else {
-          await api.unsyncSkillFromTool(skill.id, toolKey);
-          toast.success(t("mySkills.targetUninstalled", { name: skill.name, agent: displayName }));
+          await attemptRemoval(
+            (force) => api.unsyncSkillFromTool(skill.id, toolKey, force),
+            async () => {
+              toast.success(t("mySkills.targetUninstalled", { name: skill.name, agent: displayName }));
+              await refreshManagedSkills();
+            }
+          );
         }
-        await refreshManagedSkills();
       } catch (error: unknown) {
         toast.error(getErrorMessage(error, t("common.error")));
         await refreshManagedSkills();
@@ -621,7 +580,7 @@ export function MySkills() {
         setTogglingTarget(null);
       }
     },
-    [togglingTarget, tools, t, refreshManagedSkills]
+    [togglingTarget, tools, t, refreshManagedSkills, attemptRemoval]
   );
 
   const scheduleRefreshAfterDelete = useCallback(() => {
@@ -760,26 +719,11 @@ export function MySkills() {
   };
 
   const handleBatchSyncAgents = async (agentKeys: string[]) => {
-    const selectedSkillsList = skills.filter((s) => selectedIds.has(s.id));
-    let synced = 0;
-    let failed = 0;
-    for (const skill of selectedSkillsList) {
-      for (const agentKey of agentKeys) {
-        if (skill.targets.some((target) => target.tool === agentKey)) continue;
-        try {
-          await api.syncSkillToTool(skill.id, agentKey);
-          synced++;
-        } catch {
-          failed++;
-        }
-      }
-    }
-    if (synced > 0) {
-      toast.success(t("mySkills.batchSynced", { count: synced }));
-    }
-    if (failed > 0) {
-      toast.error(t("mySkills.batchSyncFailed", { count: failed }));
-    }
+    await deployMissing(
+      skills.filter((s) => selectedIds.has(s.id)),
+      tools.filter((tool) => agentKeys.includes(tool.key)),
+      t
+    );
     await Promise.all([refreshManagedSkills(), refreshTools()]);
   };
 
@@ -1013,6 +957,20 @@ export function MySkills() {
     } catch (error: unknown) {
       toast.error(getErrorMessage(error, t("common.error")));
       return false;
+    }
+  };
+
+  /** Persist the local note. Note lives only in skill_notes, never in SKILL.md. */
+  const handleSaveNote = async (skill: ManagedSkill, rawValue: string) => {
+    const value = rawValue.trim();
+    setNoteEditSkillId(null);
+    setNoteInput("");
+    if (value === (skill.note ?? "")) return;
+    try {
+      await api.setSkillNote(skill.id, value);
+      await refreshManagedSkills();
+    } catch (error: unknown) {
+      toast.error(getErrorMessage(error, t("common.error")));
     }
   };
 
@@ -1661,6 +1619,16 @@ export function MySkills() {
                     <p className="text-[13px] leading-[18px] text-muted truncate">
                       {skill.description || "—"}
                     </p>
+                    <SkillNoteEditor
+                      note={skill.note ?? ""}
+                      placeholder={t("mySkills.notePlaceholder")}
+                      editing={noteEditSkillId === skill.id}
+                      value={noteInput}
+                      onValueChange={setNoteInput}
+                      onStartEditing={() => { setNoteEditSkillId(skill.id); setNoteInput(skill.note ?? ""); }}
+                      onStopEditing={() => { setNoteEditSkillId(null); setNoteInput(""); }}
+                      onCommit={(value) => { void handleSaveNote(skill, value); }}
+                    />
                     {((badge && !showUpdatePill) || conflictIds.has(skill.id)) && (
                       <div className="mt-2 flex flex-wrap items-center gap-1.5">
                         {conflictIds.has(skill.id) && (
@@ -1931,10 +1899,8 @@ export function MySkills() {
         skill={selectedSkill}
         onClose={closeSkillDetail}
         tools={tools}
-        toolToggles={toolToggles}
-        togglingTool={togglingToolKey}
-        onToggleTool={handleToggleSkillTool}
-        isActivePreset={Boolean(viewedPreset && viewedPreset.id === activePreset?.id)}
+        togglingTool={selectedSkill && togglingTarget?.skillId === selectedSkill.id ? togglingTarget.tool : null}
+        onToggleTool={selectedSkill ? (toolKey, enabled) => { void handleToggleSkillTarget(selectedSkill, toolKey, enabled); } : undefined}
         projects={projects}
         onProjectsChanged={refreshProjects}
         viewedPresetName={viewedPreset ? viewedPresetName : null}
@@ -1952,6 +1918,7 @@ export function MySkills() {
         allTags={allTags}
         onAddTag={selectedSkill ? (tag) => handleAddTag(selectedSkill, tag) : undefined}
         onRemoveTag={selectedSkill ? (tag) => { void handleRemoveTag(selectedSkill, tag); } : undefined}
+        onSaveNote={selectedSkill ? (value) => { void handleSaveNote(selectedSkill, value); } : undefined}
       />
 
       <ConfirmDialog
@@ -2064,6 +2031,7 @@ export function MySkills() {
         onClose={() => setBatchSyncDialogOpen(false)}
         onApply={handleBatchSyncAgents}
       />
+      {editedCopyDialog}
     </div>
   );
 }
