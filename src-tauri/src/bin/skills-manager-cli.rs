@@ -1378,15 +1378,28 @@ fn resolve_skill_references(
     Ok(skills)
 }
 
+#[derive(Clone, Copy)]
+enum PairCheck {
+    PlanDeployment,
+    VerifyDeployment,
+    Removal,
+}
+
 fn copy_is_current_for_deploy(
     store: &SkillStore,
     target: &app_lib::core::skill_store::SkillTargetRecord,
+    desired: sync_engine::SyncMode,
+    check: PairCheck,
 ) -> bool {
+    if matches!(check, PairCheck::VerifyDeployment) {
+        return true;
+    }
     let Ok(Some(skill)) = store.get_skill_by_id(&target.skill_id) else {
         return false;
     };
     match (&target.source_hash, &skill.content_hash) {
         (Some(previous), Some(current)) => previous == current,
+        _ if matches!(desired, sync_engine::SyncMode::Symlink) => false,
         _ => sync_engine::copy_is_unedited(
             Path::new(&target.target_path),
             Path::new(&skill.central_path),
@@ -1404,6 +1417,7 @@ fn target_is_current_for_deploy(
     target: &app_lib::core::skill_store::SkillTargetRecord,
     configured_mode: Option<&str>,
     places: &std::collections::HashSet<String>,
+    check: PairCheck,
 ) -> bool {
     if target.status != "ok" || !places.contains(&target.id) {
         return false;
@@ -1416,7 +1430,7 @@ fn target_is_current_for_deploy(
         return false;
     }
     if !path.is_symlink() {
-        return target.mode == "copy" && copy_is_current_for_deploy(store, target);
+        return target.mode == "copy" && copy_is_current_for_deploy(store, target, mode, check);
     }
     matches!(mode, sync_engine::SyncMode::Symlink)
         && scenario_service::library_source(store, &target.skill_id)
@@ -1428,7 +1442,7 @@ fn deployment_pairs(
     targets: &[app_lib::core::skill_store::SkillTargetRecord],
     skill_ids: &[String],
     agent_keys: &[String],
-    deploy: bool,
+    check: PairCheck,
 ) -> anyhow::Result<std::collections::HashSet<(String, String)>> {
     use std::collections::HashSet;
     let skills: HashSet<_> = skill_ids.iter().collect();
@@ -1436,6 +1450,7 @@ fn deployment_pairs(
     let selected = targets
         .iter()
         .filter(|row| skills.contains(&row.skill_id) && agents.contains(&row.tool));
+    let deploy = !matches!(check, PairCheck::Removal);
     let mode = if deploy {
         store.get_setting("sync_mode")?
     } else {
@@ -1446,10 +1461,34 @@ fn deployment_pairs(
     Ok(selected
         .filter(|target| {
             places.as_ref().map_or(true, |ids| {
-                target_is_current_for_deploy(store, target, mode.as_deref(), ids)
+                target_is_current_for_deploy(store, target, mode.as_deref(), ids, check)
             })
         })
         .map(|target| (target.skill_id.clone(), target.tool.clone()))
+        .collect())
+}
+
+fn changed_deployment_pairs(
+    store: &SkillStore,
+    targets: &[app_lib::core::skill_store::SkillTargetRecord],
+    skill_ids: &[String],
+    agent_keys: &[String],
+    deploy: bool,
+) -> anyhow::Result<std::collections::HashSet<(String, String)>> {
+    let check = if deploy {
+        PairCheck::PlanDeployment
+    } else {
+        PairCheck::Removal
+    };
+    let existing = deployment_pairs(store, targets, skill_ids, agent_keys, check)?;
+    Ok(skill_ids
+        .iter()
+        .flat_map(|skill_id| {
+            agent_keys
+                .iter()
+                .map(move |agent| (skill_id.clone(), agent.clone()))
+        })
+        .filter(|pair| existing.contains(pair) != deploy)
         .collect())
 }
 
@@ -1481,23 +1520,8 @@ fn run_skill_deployment(
     // A deployed pair still changes when the deployment rewrites it: wrong
     // mode (#654) or a path outside the agent's current directory (#718). It
     // has to be counted and audited.
-    let existing = deployment_pairs(store, &existing_targets, &skill_ids, &agent_keys, deploy)?;
-    let changed: std::collections::HashSet<(String, String)> = skills
-        .iter()
-        .flat_map(|skill| {
-            agent_keys
-                .iter()
-                .map(move |agent| (skill.id.clone(), agent.clone()))
-        })
-        .filter(|pair| {
-            let present = existing.contains(pair);
-            if deploy {
-                !present
-            } else {
-                present
-            }
-        })
-        .collect();
+    let changed =
+        changed_deployment_pairs(store, &existing_targets, &skill_ids, &agent_keys, deploy)?;
     let changed_pairs = changed.len();
 
     let mut preserved: Vec<String> = Vec::new();
@@ -1556,6 +1580,27 @@ fn run_skill_deployment(
     })
 }
 
+fn apply_deployment(
+    store: &SkillStore,
+    skill_ids: &[String],
+    agent_keys: &[String],
+    deployed: bool,
+    forced: bool,
+) -> anyhow::Result<std::collections::HashSet<(String, String)>> {
+    if deployed {
+        return scenario_service::deploy_skills_to_tools(store, skill_ids, agent_keys)
+            .map_err(map_app_err);
+    }
+    let mode = if forced {
+        scenario_service::BatchApplyMode::ForceRemove
+    } else {
+        scenario_service::BatchApplyMode::Remove
+    };
+    scenario_service::apply_skills_to_tools(store, skill_ids, agent_keys, mode)
+        .map_err(map_app_err)?;
+    Ok(std::collections::HashSet::new())
+}
+
 fn apply_and_verify_deployment(
     store: &SkillStore,
     skill_ids: &[String],
@@ -1564,22 +1609,16 @@ fn apply_and_verify_deployment(
     previous_targets: &[app_lib::core::skill_store::SkillTargetRecord],
     forced: bool,
 ) -> anyhow::Result<DeploymentVerification> {
-    let failed = if deployed {
-        scenario_service::deploy_skills_to_tools(store, skill_ids, agent_keys)
-            .map_err(map_app_err)?
-    } else {
-        let mode = if forced {
-            scenario_service::BatchApplyMode::ForceRemove
-        } else {
-            scenario_service::BatchApplyMode::Remove
-        };
-        scenario_service::apply_skills_to_tools(store, skill_ids, agent_keys, mode)
-            .map_err(map_app_err)?;
-        std::collections::HashSet::new()
-    };
+    let failed = apply_deployment(store, skill_ids, agent_keys, deployed, forced)?;
     let current_targets = store.get_all_targets()?;
     let pairs = if deployed {
-        deployment_pairs(store, &current_targets, skill_ids, agent_keys, true)?
+        deployment_pairs(
+            store,
+            &current_targets,
+            skill_ids,
+            agent_keys,
+            PairCheck::VerifyDeployment,
+        )?
     } else {
         std::collections::HashSet::new()
     };
@@ -3349,23 +3388,8 @@ fn run_preset_deployment(
         bail!("no enabled, installed coding agents found");
     }
     let pair_count = skill_ids.len() * agent_keys.len();
-    let existing = deployment_pairs(store, &existing_targets, &skill_ids, &agent_keys, deploy)?;
-    let changed: std::collections::HashSet<(String, String)> = skill_ids
-        .iter()
-        .flat_map(|skill_id| {
-            agent_keys
-                .iter()
-                .map(move |agent| (skill_id.clone(), agent.clone()))
-        })
-        .filter(|pair| {
-            let present = existing.contains(pair);
-            if deploy {
-                !present
-            } else {
-                present
-            }
-        })
-        .collect();
+    let changed =
+        changed_deployment_pairs(store, &existing_targets, &skill_ids, &agent_keys, deploy)?;
     let changed_pairs = changed.len();
 
     let mut preserved: Vec<String> = Vec::new();
@@ -5105,6 +5129,14 @@ mod tests {
             assert_eq!(run(true), 1);
             assert_eq!(store.list_audit(None).unwrap().len(), before);
             assert_eq!(run(false), 1);
+            assert_eq!(store.list_audit(None).unwrap().len(), before + 1);
+            assert_eq!(run(true), 0);
+            store.set_setting("sync_mode", "symlink").unwrap();
+            let before = store.list_audit(None).unwrap().len();
+            assert_eq!(run(true), 1);
+            assert!(!root.join("demo").is_symlink());
+            assert_eq!(run(false), 1);
+            assert!(root.join("demo").is_symlink());
             assert_eq!(store.list_audit(None).unwrap().len(), before + 1);
             assert_eq!(run(true), 0);
         }
