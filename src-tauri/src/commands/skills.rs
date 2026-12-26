@@ -2299,8 +2299,7 @@ fn display_targets(store: &SkillStore, targets: Vec<SkillTargetRecord>) -> Vec<T
     targets
         .into_iter()
         .map(|target| TargetDto {
-            in_reading_place: places.contains(&target.id)
-                && Path::new(&target.target_path).try_exists().unwrap_or(true),
+            in_reading_place: places.contains(&target.id),
             id: target.id,
             skill_id: target.skill_id,
             tool: target.tool,
@@ -2310,6 +2309,18 @@ fn display_targets(store: &SkillStore, targets: Vec<SkillTargetRecord>) -> Vec<T
             synced_at: target.synced_at,
         })
         .collect()
+}
+
+fn deployment_present(source: &Path, target: &TargetDto) -> bool {
+    let path = Path::new(&target.target_path);
+    match path.metadata() {
+        Err(error) => error.kind() == std::io::ErrorKind::PermissionDenied,
+        Ok(metadata) if !metadata.is_dir() => false,
+        Ok(_) if target.mode == "symlink" || path.is_symlink() => {
+            sync_engine::is_target_current(source, path, sync_engine::SyncMode::Symlink, None, None)
+        }
+        Ok(_) => true,
+    }
 }
 
 fn managed_skill_to_dto(
@@ -2323,6 +2334,11 @@ fn managed_skill_to_dto(
         .iter()
         .filter(|target| target.skill_id == skill.id)
         .cloned()
+        .map(|mut target| {
+            target.in_reading_place = target.in_reading_place
+                && deployment_present(Path::new(&skill.central_path), &target);
+            target
+        })
         .collect();
 
     let preset_ids = store.get_scenarios_for_skill(&skill.id).unwrap_or_default();

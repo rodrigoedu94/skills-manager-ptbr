@@ -5176,7 +5176,10 @@ mod tests {
         assert!(!displayed());
         assert_eq!(run(false), 1);
         assert!(displayed());
-        assert_eq!(fs::read_to_string(tmp.path().join("saved/notes.md")).unwrap(), "local");
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("saved/notes.md")).unwrap(),
+            "local"
+        );
     }
 
     #[cfg(unix)]
@@ -5204,6 +5207,20 @@ mod tests {
         let skill = app_lib::commands::skills::managed_skill_by_id(&store, "skill-demo").unwrap();
         assert_eq!(Path::new(&skill.targets[0].target_path), alias.join("demo"));
         assert!(skill.targets[0].in_reading_place);
+        let unrelated = tmp.path().join("unrelated");
+        fs::create_dir(&unrelated).unwrap();
+        fs::write(unrelated.join("SKILL.md"), "# Other").unwrap();
+        fs::remove_file(root.join("demo")).unwrap();
+        std::os::unix::fs::symlink(&unrelated, root.join("demo")).unwrap();
+        let replaced =
+            app_lib::commands::skills::managed_skill_by_id(&store, "skill-demo").unwrap();
+        assert!(!replaced.targets[0].in_reading_place);
+        assert_eq!(deploy().changed_pairs, 1);
+        assert_eq!(
+            fs::read_to_string(unrelated.join("SKILL.md")).unwrap(),
+            "# Other"
+        );
+        assert_eq!(deploy().changed_pairs, 0);
         point_test_agent_at(&store, tmp.path());
         let moved = app_lib::commands::skills::managed_skill_by_id(&store, "skill-demo").unwrap();
         assert!(!moved.targets[0].in_reading_place);
