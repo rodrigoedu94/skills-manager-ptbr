@@ -1378,6 +1378,23 @@ fn resolve_skill_references(
     Ok(skills)
 }
 
+fn copy_is_current_for_deploy(
+    store: &SkillStore,
+    target: &app_lib::core::skill_store::SkillTargetRecord,
+) -> bool {
+    let Ok(Some(skill)) = store.get_skill_by_id(&target.skill_id) else {
+        return false;
+    };
+    match (&target.source_hash, &skill.content_hash) {
+        (Some(previous), Some(current)) => previous == current,
+        _ => sync_engine::copy_is_unedited(
+            Path::new(&target.target_path),
+            Path::new(&skill.central_path),
+        )
+        .unwrap_or(false),
+    }
+}
+
 /// A recorded deployment a deploy leaves alone: healthy, in the mode the
 /// `sync_mode` setting asks for (#654), and under the agent's current skills
 /// directory. A built-in agent whose default directory moved still has rows at
@@ -1399,7 +1416,7 @@ fn target_is_current_for_deploy(
         return false;
     }
     if !path.is_symlink() {
-        return target.mode == "copy";
+        return target.mode == "copy" && copy_is_current_for_deploy(store, target);
     }
     matches!(mode, sync_engine::SyncMode::Symlink)
         && scenario_service::library_source(store, &target.skill_id)
@@ -5054,6 +5071,68 @@ mod tests {
         let targets = store.get_all_targets().unwrap();
         assert_eq!(Path::new(&targets[0].target_path), root.join("demo"));
         assert!(root.join("demo").is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn alias_reports_hashless_copy_updates_for_skills_and_presets() {
+        for preset in [false, true] {
+            let tmp = tempdir().unwrap();
+            let (store, root) = two_preset_fixture(tmp.path(), &["skill-demo"], &[]);
+            let agents = ["test_agent".into()];
+            let run = |dry| {
+                if preset {
+                    run_preset_deployment(&store, "Demo", &agents, true, dry, false)
+                        .unwrap()
+                        .changed_pairs
+                } else {
+                    run_skill_deployment(&store, &["demo".into()], &agents, true, dry, false)
+                        .unwrap()
+                        .changed_pairs
+                }
+            };
+            assert_eq!(run(false), 1);
+            let alias = tmp.path().join("alias");
+            std::os::unix::fs::symlink(&root, &alias).unwrap();
+            point_test_agent_at(&store, &alias);
+            let before = store.list_audit(None).unwrap().len();
+            let notes = root.join("demo/notes.md");
+            fs::write(&notes, "local").unwrap();
+            assert_eq!(run(true), 1);
+            assert_eq!(fs::read_to_string(&notes).unwrap(), "local");
+            fs::rename(notes, tmp.path().join("saved.md")).unwrap();
+            fs::write(tmp.path().join("central/demo/notes.md"), "library").unwrap();
+            assert_eq!(run(true), 1);
+            assert_eq!(store.list_audit(None).unwrap().len(), before);
+            assert_eq!(run(false), 1);
+            assert_eq!(store.list_audit(None).unwrap().len(), before + 1);
+            assert_eq!(run(true), 0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn alias_keeps_edited_copy_when_library_hash_matches() {
+        let tmp = tempdir().unwrap();
+        let (store, root) = sync_mode_fixture(tmp.path(), "copy");
+        let mut skill = store.get_skill_by_id("skill-demo").unwrap().unwrap();
+        skill.content_hash = Some("v1".into());
+        store.upsert_skill(&skill).unwrap();
+        let agents = ["test_agent".into()];
+        let run = |dry| {
+            run_skill_deployment(&store, &["demo".into()], &agents, true, dry, false)
+                .unwrap()
+                .changed_pairs
+        };
+        assert_eq!(run(false), 1);
+        let notes = root.join("demo/notes.md");
+        fs::write(&notes, "local").unwrap();
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        point_test_agent_at(&store, &alias);
+        assert_eq!(run(true), 0);
+        assert_eq!(run(false), 0);
+        assert_eq!(fs::read_to_string(notes).unwrap(), "local");
     }
 
     #[cfg(unix)]
