@@ -49,6 +49,7 @@ export interface SkillTarget {
   skill_id: string;
   tool: string;
   target_path: string;
+  in_reading_place: boolean;
   mode: string;
   status: string;
   synced_at: number | null;

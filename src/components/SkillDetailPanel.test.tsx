@@ -74,7 +74,7 @@ function tool(key: string, installed = true, enabled = true): ToolInfo {
 const tools = [tool("codex"), tool("claude_code"), tool("gemini_cli", true, false), tool("opencode", false)];
 
 function target(toolKey: string): SkillTarget {
-  return { id: toolKey, skill_id: "demo", tool: toolKey, target_path: `/agents/${toolKey}/demo`, mode: "symlink", status: "ok", synced_at: 1 };
+  return { id: toolKey, skill_id: "demo", tool: toolKey, target_path: `/agents/${toolKey}/demo`, in_reading_place: true, mode: "symlink", status: "ok", synced_at: 1 };
 }
 
 // Deployed to codex, to gemini_cli (disabled in Settings since) and to an
