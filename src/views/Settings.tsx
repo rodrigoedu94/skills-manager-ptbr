@@ -220,7 +220,7 @@ export function Settings() {
     if (!editingPathKey || !editingPathValue.trim()) return;
     try {
       await api.setCustomToolPath(editingPathKey, editingPathValue.trim());
-      await refreshTools();
+      await Promise.all([refreshTools(), refreshManagedSkills()]);
       toast.success(t("settings.pathSaved"));
     } catch (e) {
       toast.error(String(e));
@@ -260,7 +260,7 @@ export function Settings() {
   const handleResetPath = async (key: string) => {
     try {
       await api.resetCustomToolPath(key);
-      await refreshTools();
+      await Promise.all([refreshTools(), refreshManagedSkills()]);
       toast.success(t("settings.pathReset"));
     } catch {
       toast.error(t("common.error"));
@@ -300,7 +300,7 @@ export function Settings() {
     setAddingCustom(true);
     try {
       await api.addCustomTool(trimKey, trimName, trimPath, trimProjectPath || undefined, customIcon);
-      await refreshTools();
+      await Promise.all([refreshTools(), refreshManagedSkills()]);
       toast.success(t("settings.customAgentAdded"));
       setShowAddCustom(false);
       setCustomName("");
@@ -341,7 +341,7 @@ export function Settings() {
     if (!shouldRemove) return;
     try {
       await api.removeCustomTool(key);
-      await refreshTools();
+      await Promise.all([refreshTools(), refreshManagedSkills()]);
       toast.success(t("settings.customAgentRemoved"));
     } catch {
       toast.error(t("common.error"));
@@ -408,7 +408,7 @@ export function Settings() {
 
   const handleRefresh = async () => {
     setRefreshing(true);
-    await refreshTools();
+    await Promise.all([refreshTools(), refreshManagedSkills()]);
     setRefreshing(false);
     toast.success(t("common.success"));
   };

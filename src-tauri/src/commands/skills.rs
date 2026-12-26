@@ -232,12 +232,13 @@ pub struct ManagedSkillDto {
     pub note: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct TargetDto {
     pub id: String,
     pub skill_id: String,
     pub tool: String,
     pub target_path: String,
+    pub in_reading_place: bool,
     pub mode: String,
     pub status: String,
     pub synced_at: Option<i64>,
@@ -374,7 +375,7 @@ pub async fn get_managed_skills(
     tauri::async_runtime::spawn_blocking(move || {
         let start = Instant::now();
         let skills = store.get_all_skills().map_err(AppError::db)?;
-        let all_targets = store.get_all_targets().map_err(AppError::db)?;
+        let all_targets = display_targets(&store, store.get_all_targets().map_err(AppError::db)?);
         let tags_map = store.get_tags_map().map_err(AppError::db)?;
         let notes_map = store.get_notes_map().map_err(AppError::db)?;
         let count = skills.len();
@@ -401,7 +402,7 @@ pub async fn get_skills_for_preset(
         let skills = store
             .get_skills_for_scenario(&preset_id)
             .map_err(AppError::db)?;
-        let all_targets = store.get_all_targets().map_err(AppError::db)?;
+        let all_targets = display_targets(&store, store.get_all_targets().map_err(AppError::db)?);
         let tags_map = store.get_tags_map().map_err(AppError::db)?;
         let notes_map = store.get_notes_map().map_err(AppError::db)?;
 
@@ -2293,24 +2294,50 @@ pub async fn detach_local_skill_source(
     .await?
 }
 
+fn display_targets(store: &SkillStore, targets: Vec<SkillTargetRecord>) -> Vec<TargetDto> {
+    let places = scenario_service::targets_in_reading_place(store, &targets);
+    targets
+        .into_iter()
+        .map(|target| TargetDto {
+            in_reading_place: places.contains(&target.id),
+            id: target.id,
+            skill_id: target.skill_id,
+            tool: target.tool,
+            target_path: target.target_path,
+            mode: target.mode,
+            status: target.status,
+            synced_at: target.synced_at,
+        })
+        .collect()
+}
+
+fn deployment_present(source: &Path, target: &TargetDto) -> bool {
+    let path = Path::new(&target.target_path);
+    match path.metadata() {
+        Err(error) => error.kind() == std::io::ErrorKind::PermissionDenied,
+        Ok(metadata) if !metadata.is_dir() => false,
+        Ok(_) if target.mode == "symlink" || path.is_symlink() => {
+            sync_engine::is_target_current(source, path, sync_engine::SyncMode::Symlink, None, None)
+        }
+        Ok(_) => true,
+    }
+}
+
 fn managed_skill_to_dto(
     store: &SkillStore,
     skill: SkillRecord,
-    all_targets: &[SkillTargetRecord],
+    all_targets: &[TargetDto],
     tags_map: &std::collections::HashMap<String, Vec<String>>,
     notes_map: &std::collections::HashMap<String, String>,
 ) -> ManagedSkillDto {
     let targets = all_targets
         .iter()
         .filter(|target| target.skill_id == skill.id)
-        .map(|target| TargetDto {
-            id: target.id.clone(),
-            skill_id: target.skill_id.clone(),
-            tool: target.tool.clone(),
-            target_path: target.target_path.clone(),
-            mode: target.mode.clone(),
-            status: target.status.clone(),
-            synced_at: target.synced_at,
+        .cloned()
+        .map(|mut target| {
+            target.in_reading_place = target.in_reading_place
+                && deployment_present(Path::new(&skill.central_path), &target);
+            target
         })
         .collect();
 
@@ -2361,7 +2388,10 @@ pub fn managed_skill_by_id(
         .get_skill_by_id(skill_id)
         .map_err(AppError::db)?
         .ok_or_else(|| AppError::not_found("Skill not found"))?;
-    let all_targets = store.get_all_targets().map_err(AppError::db)?;
+    let targets = store
+        .get_targets_for_skill(skill_id)
+        .map_err(AppError::db)?;
+    let all_targets = display_targets(store, targets);
     let tags_map = store.get_tags_map().map_err(AppError::db)?;
     let notes_map = store.get_notes_map().map_err(AppError::db)?;
     Ok(managed_skill_to_dto(store, skill, &all_targets, &tags_map, &notes_map))

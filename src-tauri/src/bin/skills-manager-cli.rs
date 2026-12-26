@@ -1378,14 +1378,34 @@ fn resolve_skill_references(
     Ok(skills)
 }
 
-fn adapter_skills_roots(store: &SkillStore) -> std::collections::HashMap<String, PathBuf> {
-    tool_adapters::all_tool_adapters(store)
-        .into_iter()
-        .map(|adapter| {
-            let root = adapter.skills_dir();
-            (adapter.key, root)
-        })
-        .collect()
+#[derive(Clone, Copy)]
+enum PairCheck {
+    PlanDeployment,
+    VerifyDeployment,
+    Removal,
+}
+
+fn copy_is_current_for_deploy(
+    store: &SkillStore,
+    target: &app_lib::core::skill_store::SkillTargetRecord,
+    desired: sync_engine::SyncMode,
+    check: PairCheck,
+) -> bool {
+    if matches!(check, PairCheck::VerifyDeployment) {
+        return true;
+    }
+    let Ok(Some(skill)) = store.get_skill_by_id(&target.skill_id) else {
+        return false;
+    };
+    match (&target.source_hash, &skill.content_hash) {
+        (Some(previous), Some(current)) => previous == current,
+        _ if matches!(desired, sync_engine::SyncMode::Symlink) => false,
+        _ => sync_engine::copy_is_unedited(
+            Path::new(&target.target_path),
+            Path::new(&skill.central_path),
+        )
+        .unwrap_or(false),
+    }
 }
 
 /// A recorded deployment a deploy leaves alone: healthy, in the mode the
@@ -1393,18 +1413,83 @@ fn adapter_skills_roots(store: &SkillStore) -> std::collections::HashMap<String,
 /// directory. A built-in agent whose default directory moved still has rows at
 /// the old path, which the agent no longer reads (#718).
 fn target_is_current_for_deploy(
+    store: &SkillStore,
     target: &app_lib::core::skill_store::SkillTargetRecord,
     configured_mode: Option<&str>,
-    adapter_roots: &std::collections::HashMap<String, PathBuf>,
+    places: &std::collections::HashSet<String>,
+    check: PairCheck,
 ) -> bool {
-    target.status == "ok"
-        && scenario_service::recorded_mode_satisfies(
-            &target.mode,
-            sync_engine::sync_mode_for_tool(&target.tool, configured_mode),
-        )
-        && adapter_roots.get(&target.tool).is_some_and(|root| {
-            scenario_service::is_skill_path_within_root(Path::new(&target.target_path), root)
+    if target.status != "ok" || !places.contains(&target.id) {
+        return false;
+    }
+    let mode = sync_engine::sync_mode_for_tool(&target.tool, configured_mode);
+    let path = Path::new(&target.target_path);
+    if !scenario_service::recorded_mode_satisfies(&target.mode, mode)
+        || !skill_metadata::is_valid_skill_dir(path)
+    {
+        return false;
+    }
+    if !path.is_symlink() {
+        return target.mode == "copy" && copy_is_current_for_deploy(store, target, mode, check);
+    }
+    matches!(mode, sync_engine::SyncMode::Symlink)
+        && scenario_service::library_source(store, &target.skill_id)
+            .is_some_and(|source| sync_engine::is_target_current(&source, path, mode, None, None))
+}
+
+fn deployment_pairs(
+    store: &SkillStore,
+    targets: &[app_lib::core::skill_store::SkillTargetRecord],
+    skill_ids: &[String],
+    agent_keys: &[String],
+    check: PairCheck,
+) -> anyhow::Result<std::collections::HashSet<(String, String)>> {
+    use std::collections::HashSet;
+    let skills: HashSet<_> = skill_ids.iter().collect();
+    let agents: HashSet<_> = agent_keys.iter().collect();
+    let selected = targets
+        .iter()
+        .filter(|row| skills.contains(&row.skill_id) && agents.contains(&row.tool));
+    let deploy = !matches!(check, PairCheck::Removal);
+    let mode = if deploy {
+        store.get_setting("sync_mode")?
+    } else {
+        None
+    };
+    let places =
+        deploy.then(|| scenario_service::targets_in_reading_place(store, selected.clone()));
+    Ok(selected
+        .filter(|target| {
+            places.as_ref().map_or(true, |ids| {
+                target_is_current_for_deploy(store, target, mode.as_deref(), ids, check)
+            })
         })
+        .map(|target| (target.skill_id.clone(), target.tool.clone()))
+        .collect())
+}
+
+fn changed_deployment_pairs(
+    store: &SkillStore,
+    targets: &[app_lib::core::skill_store::SkillTargetRecord],
+    skill_ids: &[String],
+    agent_keys: &[String],
+    deploy: bool,
+) -> anyhow::Result<std::collections::HashSet<(String, String)>> {
+    let check = if deploy {
+        PairCheck::PlanDeployment
+    } else {
+        PairCheck::Removal
+    };
+    let existing = deployment_pairs(store, targets, skill_ids, agent_keys, check)?;
+    Ok(skill_ids
+        .iter()
+        .flat_map(|skill_id| {
+            agent_keys
+                .iter()
+                .map(move |agent| (skill_id.clone(), agent.clone()))
+        })
+        .filter(|pair| existing.contains(pair) != deploy)
+        .collect())
 }
 
 /// `force` only matters for an undeploy: it deletes copies that hold content
@@ -1435,32 +1520,8 @@ fn run_skill_deployment(
     // A deployed pair still changes when the deployment rewrites it: wrong
     // mode (#654) or a path outside the agent's current directory (#718). It
     // has to be counted and audited.
-    let configured_mode = store.get_setting("sync_mode")?;
-    let adapter_roots = adapter_skills_roots(store);
-    let existing: std::collections::HashSet<(String, String)> = existing_targets
-        .iter()
-        .filter(|target| {
-            !deploy
-                || target_is_current_for_deploy(target, configured_mode.as_deref(), &adapter_roots)
-        })
-        .map(|target| (target.skill_id.clone(), target.tool.clone()))
-        .collect();
-    let changed: std::collections::HashSet<(String, String)> = skills
-        .iter()
-        .flat_map(|skill| {
-            agent_keys
-                .iter()
-                .map(move |agent| (skill.id.clone(), agent.clone()))
-        })
-        .filter(|pair| {
-            let present = existing.contains(pair);
-            if deploy {
-                !present
-            } else {
-                present
-            }
-        })
-        .collect();
+    let changed =
+        changed_deployment_pairs(store, &existing_targets, &skill_ids, &agent_keys, deploy)?;
     let changed_pairs = changed.len();
 
     let mut preserved: Vec<String> = Vec::new();
@@ -1471,20 +1532,7 @@ fn run_skill_deployment(
         scenario_service::refuse_edited_copies(store, &skill_ids, &agent_keys)
             .map_err(map_app_err)?;
     } else if !dry_run {
-        scenario_service::apply_skills_to_tools(
-            store,
-            &skill_ids,
-            &agent_keys,
-            if deploy {
-                scenario_service::BatchApplyMode::Add
-            } else if force {
-                scenario_service::BatchApplyMode::ForceRemove
-            } else {
-                scenario_service::BatchApplyMode::Remove
-            },
-        )
-        .map_err(map_app_err)?;
-        let verification = verify_deployment_state(
+        let verification = apply_and_verify_deployment(
             store,
             &skill_ids,
             &agent_keys,
@@ -1532,7 +1580,28 @@ fn run_skill_deployment(
     })
 }
 
-fn verify_deployment_state(
+fn apply_deployment(
+    store: &SkillStore,
+    skill_ids: &[String],
+    agent_keys: &[String],
+    deployed: bool,
+    forced: bool,
+) -> anyhow::Result<std::collections::HashSet<(String, String)>> {
+    if deployed {
+        return scenario_service::deploy_skills_to_tools(store, skill_ids, agent_keys)
+            .map_err(map_app_err);
+    }
+    let mode = if forced {
+        scenario_service::BatchApplyMode::ForceRemove
+    } else {
+        scenario_service::BatchApplyMode::Remove
+    };
+    scenario_service::apply_skills_to_tools(store, skill_ids, agent_keys, mode)
+        .map_err(map_app_err)?;
+    Ok(std::collections::HashSet::new())
+}
+
+fn apply_and_verify_deployment(
     store: &SkillStore,
     skill_ids: &[String],
     agent_keys: &[String],
@@ -1540,8 +1609,19 @@ fn verify_deployment_state(
     previous_targets: &[app_lib::core::skill_store::SkillTargetRecord],
     forced: bool,
 ) -> anyhow::Result<DeploymentVerification> {
+    let failed = apply_deployment(store, skill_ids, agent_keys, deployed, forced)?;
     let current_targets = store.get_all_targets()?;
-    let adapter_roots = adapter_skills_roots(store);
+    let pairs = if deployed {
+        deployment_pairs(
+            store,
+            &current_targets,
+            skill_ids,
+            agent_keys,
+            PairCheck::VerifyDeployment,
+        )?
+    } else {
+        std::collections::HashSet::new()
+    };
     let mut failures = Vec::new();
     let mut preserved = Vec::new();
     let mut succeeded = std::collections::HashSet::new();
@@ -1554,22 +1634,16 @@ fn verify_deployment_state(
             if deployed {
                 match current.filter(|target| target.status == "ok") {
                     Some(target) => {
-                        if adapter_roots.get(agent_key).is_some_and(|root| {
-                            !scenario_service::is_skill_path_within_root(
-                                Path::new(&target.target_path),
-                                root,
-                            )
-                        }) {
+                        let pair = (skill_id.clone(), agent_key.clone());
+                        if failed.contains(&pair) {
+                            failures.push(format!("{skill_id}@{agent_key}: deployment failed"));
+                        } else if !pairs.contains(&pair) {
                             failures.push(format!(
-                                "{skill_id}@{agent_key}: target is outside the agent's current skills directory ({})",
+                                "{skill_id}@{agent_key}: target is not readable at the requested location and mode ({})",
                                 target.target_path
                             ));
-                        } else if let Err(error) = std::fs::symlink_metadata(&target.target_path) {
-                            failures.push(format!(
-                                "{skill_id}@{agent_key}: target is missing ({error})"
-                            ));
                         } else {
-                            succeeded.insert((skill_id.clone(), agent_key.clone()));
+                            succeeded.insert(pair);
                         }
                         // A deployment moved to the agent's new directory
                         // leaves the old one on disk: it may hold edits, and
@@ -3314,32 +3388,8 @@ fn run_preset_deployment(
         bail!("no enabled, installed coding agents found");
     }
     let pair_count = skill_ids.len() * agent_keys.len();
-    let configured_mode = store.get_setting("sync_mode")?;
-    let adapter_roots = adapter_skills_roots(store);
-    let existing: std::collections::HashSet<(String, String)> = existing_targets
-        .iter()
-        .filter(|target| {
-            !deploy
-                || target_is_current_for_deploy(target, configured_mode.as_deref(), &adapter_roots)
-        })
-        .map(|target| (target.skill_id.clone(), target.tool.clone()))
-        .collect();
-    let changed: std::collections::HashSet<(String, String)> = skill_ids
-        .iter()
-        .flat_map(|skill_id| {
-            agent_keys
-                .iter()
-                .map(move |agent| (skill_id.clone(), agent.clone()))
-        })
-        .filter(|pair| {
-            let present = existing.contains(pair);
-            if deploy {
-                !present
-            } else {
-                present
-            }
-        })
-        .collect();
+    let changed =
+        changed_deployment_pairs(store, &existing_targets, &skill_ids, &agent_keys, deploy)?;
     let changed_pairs = changed.len();
 
     let mut preserved: Vec<String> = Vec::new();
@@ -3350,20 +3400,7 @@ fn run_preset_deployment(
         scenario_service::refuse_edited_copies(store, &skill_ids, &agent_keys)
             .map_err(map_app_err)?;
     } else if !dry_run {
-        scenario_service::apply_skills_to_tools(
-            store,
-            &skill_ids,
-            &agent_keys,
-            if deploy {
-                scenario_service::BatchApplyMode::Add
-            } else if force {
-                scenario_service::BatchApplyMode::ForceRemove
-            } else {
-                scenario_service::BatchApplyMode::Remove
-            },
-        )
-        .map_err(map_app_err)?;
-        let verification = verify_deployment_state(
+        let verification = apply_and_verify_deployment(
             store,
             &skill_ids,
             &agent_keys,
@@ -4971,6 +5008,15 @@ mod tests {
     /// reports the old copy instead of deleting it (it may hold edits).
     #[test]
     fn deploy_treats_stale_target_path_as_drifted_and_keeps_the_old_copy() {
+        check_moved_agent(false);
+    }
+
+    #[test]
+    fn deploy_moves_a_non_recursive_agent_to_the_parent_directory() {
+        check_moved_agent(true);
+    }
+
+    fn check_moved_agent(to_parent: bool) {
         let tmp = tempdir().unwrap();
         let (store, old_root) = sync_mode_fixture(tmp.path(), "copy");
         let deploy = |dry_run: bool| {
@@ -4990,7 +5036,11 @@ mod tests {
         let old_target = old_root.join("demo");
         fs::write(old_target.join("notes.md"), "user edit").unwrap();
 
-        let new_root = tmp.path().join("new-agent-skills");
+        let new_root = if to_parent {
+            old_root.parent().unwrap().to_path_buf()
+        } else {
+            tmp.path().join("new-agent-skills")
+        };
         fs::create_dir_all(&new_root).unwrap();
         point_test_agent_at(&store, &new_root);
 
@@ -5014,6 +5064,289 @@ mod tests {
         assert_eq!(PathBuf::from(&targets[0].target_path), new_root.join("demo"));
 
         assert_eq!(deploy(false).changed_pairs, 0, "nothing left to do");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deploy_verifies_the_same_folder_through_an_alias() {
+        let tmp = tempdir().unwrap();
+        let (store, root) = sync_mode_fixture(tmp.path(), "symlink");
+        let deploy = |dry_run| {
+            run_skill_deployment(
+                &store,
+                &["demo".to_string()],
+                &["test_agent".to_string()],
+                true,
+                dry_run,
+                false,
+            )
+            .unwrap()
+        };
+        assert_eq!(deploy(false).changed_pairs, 1);
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        point_test_agent_at(&store, &alias);
+
+        let before = store.list_audit(None).unwrap().len();
+        let dry = deploy(true);
+        assert_eq!(deploy(false).changed_pairs, 0);
+        assert_eq!(dry.changed_pairs, 0);
+        assert_eq!(store.list_audit(None).unwrap().len(), before);
+        let targets = store.get_all_targets().unwrap();
+        assert_eq!(Path::new(&targets[0].target_path), root.join("demo"));
+        assert!(root.join("demo").is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn alias_reports_hashless_copy_updates_for_skills_and_presets() {
+        for preset in [false, true] {
+            let tmp = tempdir().unwrap();
+            let (store, root) = two_preset_fixture(tmp.path(), &["skill-demo"], &[]);
+            let agents = ["test_agent".into()];
+            let run = |dry| {
+                if preset {
+                    run_preset_deployment(&store, "Demo", &agents, true, dry, false)
+                        .unwrap()
+                        .changed_pairs
+                } else {
+                    run_skill_deployment(&store, &["demo".into()], &agents, true, dry, false)
+                        .unwrap()
+                        .changed_pairs
+                }
+            };
+            assert_eq!(run(false), 1);
+            let alias = tmp.path().join("alias");
+            std::os::unix::fs::symlink(&root, &alias).unwrap();
+            point_test_agent_at(&store, &alias);
+            let before = store.list_audit(None).unwrap().len();
+            let notes = root.join("demo/notes.md");
+            fs::write(&notes, "local").unwrap();
+            assert_eq!(run(true), 1);
+            assert_eq!(fs::read_to_string(&notes).unwrap(), "local");
+            fs::rename(notes, tmp.path().join("saved.md")).unwrap();
+            fs::write(tmp.path().join("central/demo/notes.md"), "library").unwrap();
+            assert_eq!(run(true), 1);
+            assert_eq!(store.list_audit(None).unwrap().len(), before);
+            assert_eq!(run(false), 1);
+            assert_eq!(store.list_audit(None).unwrap().len(), before + 1);
+            assert_eq!(run(true), 0);
+            store.set_setting("sync_mode", "symlink").unwrap();
+            let before = store.list_audit(None).unwrap().len();
+            assert_eq!(run(true), 1);
+            assert!(!root.join("demo").is_symlink());
+            assert_eq!(run(false), 1);
+            assert!(root.join("demo").is_symlink());
+            assert_eq!(store.list_audit(None).unwrap().len(), before + 1);
+            assert_eq!(run(true), 0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn alias_keeps_edited_copy_when_library_hash_matches() {
+        let tmp = tempdir().unwrap();
+        let (store, root) = sync_mode_fixture(tmp.path(), "copy");
+        let mut skill = store.get_skill_by_id("skill-demo").unwrap().unwrap();
+        skill.content_hash = Some("v1".into());
+        store.upsert_skill(&skill).unwrap();
+        let agents = ["test_agent".into()];
+        let run = |dry| {
+            run_skill_deployment(&store, &["demo".into()], &agents, true, dry, false)
+                .unwrap()
+                .changed_pairs
+        };
+        assert_eq!(run(false), 1);
+        let notes = root.join("demo/notes.md");
+        fs::write(&notes, "local").unwrap();
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        point_test_agent_at(&store, &alias);
+        assert_eq!(run(true), 0);
+        assert_eq!(run(false), 0);
+        assert_eq!(fs::read_to_string(&notes).unwrap(), "local");
+        let displayed = || {
+            app_lib::commands::skills::managed_skill_by_id(&store, "skill-demo")
+                .unwrap()
+                .targets[0]
+                .in_reading_place
+        };
+        assert!(displayed());
+        fs::rename(root.join("demo"), tmp.path().join("saved")).unwrap();
+        assert!(!displayed());
+        assert_eq!(run(false), 1);
+        assert!(displayed());
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("saved/notes.md")).unwrap(),
+            "local"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_skill_reports_the_same_alias_as_the_cli() {
+        let tmp = tempdir().unwrap();
+        let (store, root) = sync_mode_fixture(tmp.path(), "symlink");
+        let alias = root.join("again");
+        std::os::unix::fs::symlink(".", &alias).unwrap();
+        point_test_agent_at(&store, &alias);
+        let deploy = || {
+            run_skill_deployment(
+                &store,
+                &["demo".into()],
+                &["test_agent".into()],
+                true,
+                false,
+                false,
+            )
+            .unwrap()
+        };
+        assert_eq!(deploy().changed_pairs, 1);
+        point_test_agent_at(&store, &root);
+        assert_eq!(deploy().changed_pairs, 0);
+        let skill = app_lib::commands::skills::managed_skill_by_id(&store, "skill-demo").unwrap();
+        assert_eq!(Path::new(&skill.targets[0].target_path), alias.join("demo"));
+        assert!(skill.targets[0].in_reading_place);
+        let unrelated = tmp.path().join("unrelated");
+        fs::create_dir(&unrelated).unwrap();
+        fs::write(unrelated.join("SKILL.md"), "# Other").unwrap();
+        fs::remove_file(root.join("demo")).unwrap();
+        std::os::unix::fs::symlink(&unrelated, root.join("demo")).unwrap();
+        let replaced =
+            app_lib::commands::skills::managed_skill_by_id(&store, "skill-demo").unwrap();
+        assert!(!replaced.targets[0].in_reading_place);
+        assert_eq!(deploy().changed_pairs, 1);
+        assert_eq!(
+            fs::read_to_string(unrelated.join("SKILL.md")).unwrap(),
+            "# Other"
+        );
+        assert_eq!(deploy().changed_pairs, 0);
+        point_test_agent_at(&store, tmp.path());
+        let moved = app_lib::commands::skills::managed_skill_by_id(&store, "skill-demo").unwrap();
+        assert!(!moved.targets[0].in_reading_place);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn broken_link_through_read_only_alias_is_not_deployed() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let tmp = tempdir().unwrap();
+        let (store, root) = two_preset_fixture(tmp.path(), &["skill-demo"], &[]);
+        store.set_setting("sync_mode", "symlink").unwrap();
+        let agents = ["test_agent".into()];
+        let deploy =
+            |dry| run_skill_deployment(&store, &["demo".into()], &agents, true, dry, false);
+        deploy(false).unwrap();
+        let target = root.join("demo");
+        fs::remove_file(&target).unwrap();
+        symlink("missing", &target).unwrap();
+        let alias = tmp.path().join("alias");
+        symlink(&root, &alias).unwrap();
+        point_test_agent_at(&store, &alias);
+
+        let before = store.list_audit(None).unwrap().len();
+        let permissions = root.metadata().unwrap().permissions();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+        let skill = deploy(false);
+        let preset = run_preset_deployment(&store, "Demo", &agents, true, false, false);
+        fs::set_permissions(&root, permissions).unwrap();
+        assert!(skill.is_err() && preset.is_err(), "{skill:?} {preset:?}");
+        assert!(!target.exists());
+        let dto = app_lib::commands::skills::managed_skill_by_id(&store, "skill-demo").unwrap();
+        assert!(!dto.targets[0].in_reading_place);
+        assert_eq!(store.list_audit(None).unwrap().len(), before);
+        assert_eq!(deploy(true).unwrap().changed_pairs, 1);
+        assert_eq!(deploy(false).unwrap().changed_pairs, 1);
+        assert!(target.join("SKILL.md").is_file());
+        assert_eq!(store.list_audit(None).unwrap().len(), before + 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_link_in_place_of_recorded_copy_satisfies_symlink_mode() {
+        let tmp = tempdir().unwrap();
+        let (store, root) = two_preset_fixture(tmp.path(), &["skill-demo"], &[]);
+        let mut skill = store.get_skill_by_id("skill-demo").unwrap().unwrap();
+        skill.content_hash = Some("v1".into());
+        store.upsert_skill(&skill).unwrap();
+        let agents = ["test_agent".into()];
+        let deploy = || run_skill_deployment(&store, &["demo".into()], &agents, true, false, false);
+        deploy().unwrap();
+        fs::remove_dir_all(root.join("demo")).unwrap();
+        std::os::unix::fs::symlink(&skill.central_path, root.join("demo")).unwrap();
+        store.set_setting("sync_mode", "symlink").unwrap();
+        let before = store.list_audit(None).unwrap().len();
+        assert_eq!(deploy().unwrap().changed_pairs, 0);
+        let preset = run_preset_deployment(&store, "Demo", &agents, true, false, false).unwrap();
+        assert_eq!(preset.changed_pairs, 0);
+        assert_eq!(store.list_audit(None).unwrap().len(), before);
+
+        store.set_setting("sync_mode", "copy").unwrap();
+        assert!(deploy().is_err());
+        assert!(root.join("demo").is_symlink());
+        assert_eq!(store.list_audit(None).unwrap().len(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn broken_old_alias_does_not_block_retargeting_or_removal() {
+        for deploy in [true, false] {
+            let tmp = tempdir().unwrap();
+            let (store, root) = sync_mode_fixture(tmp.path(), "copy");
+            let alias = tmp.path().join("alias");
+            std::os::unix::fs::symlink(&root, &alias).unwrap();
+            point_test_agent_at(&store, &alias);
+            let run = |add, dry| {
+                run_skill_deployment(
+                    &store,
+                    &["demo".into()],
+                    &["test_agent".into()],
+                    add,
+                    dry,
+                    false,
+                )
+            };
+            run(true, false).unwrap();
+            let original = tmp.path().join("moved");
+            fs::rename(root, &original).unwrap();
+            let edited = original.join("demo/SKILL.md");
+            fs::write(&edited, "user edit").unwrap();
+            let new = tmp.path().join("new");
+            fs::create_dir(&new).unwrap();
+            point_test_agent_at(&store, &new);
+            assert_eq!(run(deploy, true).unwrap().changed_pairs, 1);
+            assert_eq!(run(deploy, false).unwrap().changed_pairs, 1);
+            assert_eq!(new.join("demo/SKILL.md").is_file(), deploy);
+            assert_eq!(fs::read_to_string(edited).unwrap(), "user edit");
+            assert_eq!(store.get_all_targets().unwrap().len(), usize::from(deploy));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_mode_change_through_alias_is_not_audited() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let tmp = tempdir().unwrap();
+        let (store, root) = two_preset_fixture(tmp.path(), &["skill-demo"], &[]);
+        store.set_setting("sync_mode", "symlink").unwrap();
+        let agents = ["test_agent".to_string()];
+        let deploy = || run_skill_deployment(&store, &["demo".into()], &agents, true, false, false);
+        deploy().unwrap();
+        let alias = tmp.path().join("alias");
+        symlink(&root, &alias).unwrap();
+        point_test_agent_at(&store, &alias);
+        store.set_setting("sync_mode", "copy").unwrap();
+        let before = store.list_audit(None).unwrap().len();
+        let permissions = root.metadata().unwrap().permissions();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+        let skill = deploy();
+        let preset = run_preset_deployment(&store, "Demo", &agents, true, false, false);
+        fs::set_permissions(&root, permissions).unwrap();
+        assert!(skill.is_err() && preset.is_err());
+        let target = root.join("demo");
+        assert!(target.is_symlink());
+        assert_eq!(recorded_mode(&store), "symlink");
+        assert_eq!(store.list_audit(None).unwrap().len(), before);
     }
 
     #[test]

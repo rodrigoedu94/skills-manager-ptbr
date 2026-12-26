@@ -96,11 +96,37 @@ fn deployment_target(
         .map(|target| PathBuf::from(&target.target_path))
         // Keep the recorded place (a Hermes category, an imported folder
         // name) while the agent still reads it, spelled as recorded or not.
-        .filter(|path| {
-            in_reading_place(adapter, &root, path)
-                || agent_reads(adapter, &canonical_root(&root), path, &mut HashMap::new())
-        })
+        .filter(|path| deployed_place(adapter, &root, path, &mut HashMap::new()))
         .unwrap_or_else(|| root.join(target_name))
+}
+
+fn deployed_place(
+    adapter: &tool_adapters::ToolAdapter,
+    root: &Path,
+    path: &Path,
+    memo: &mut HashMap<PathBuf, PathBuf>,
+) -> bool {
+    in_reading_place(adapter, root, path) || agent_reads(adapter, &canonical_root(root), path, memo)
+}
+
+/// Location only. An edited copy still occupies its place and must be left alone by additive deploys.
+pub fn targets_in_reading_place<'a>(
+    store: &SkillStore,
+    rows: impl IntoIterator<Item = &'a SkillTargetRecord>,
+) -> HashSet<String> {
+    let agents: HashMap<_, _> = tool_adapters::all_tool_adapters(store)
+        .into_iter()
+        .map(|adapter| (adapter.key.clone(), (adapter.skills_dir(), adapter)))
+        .collect();
+    let mut memo = HashMap::new();
+    rows.into_iter()
+        .filter(|row| {
+            agents.get(&row.tool).is_some_and(|(root, adapter)| {
+                deployed_place(adapter, root, Path::new(&row.target_path), &mut memo)
+            })
+        })
+        .map(|row| row.id.clone())
+        .collect()
 }
 
 /// `root` resolved, for comparing with `ownership_key`s.
@@ -1688,7 +1714,7 @@ pub fn apply_skills_to_tools(
         refuse_edited_copies(store, skill_ids, tool_keys)?;
     }
     match mode {
-        BatchApplyMode::Add => apply_add(store, skill_ids, tool_keys, false),
+        BatchApplyMode::Add => deploy_skills_to_tools(store, skill_ids, tool_keys).map(drop),
         BatchApplyMode::Remove => apply_remove(store, skill_ids, tool_keys, false),
         BatchApplyMode::ForceRemove => apply_remove(store, skill_ids, tool_keys, true),
     }
@@ -1703,16 +1729,22 @@ pub fn preflight_add_skills_to_tools(
     if skill_ids.is_empty() || tool_keys.is_empty() {
         return Ok(());
     }
-    apply_add(store, skill_ids, tool_keys, true)
+    apply_add(store, skill_ids, tool_keys, true).map(drop)
 }
 
-fn apply_add(
+/// Pairs whose write or record failed. Their previous record can still say "ok".
+pub fn deploy_skills_to_tools(
     store: &SkillStore,
     skill_ids: &[String],
     tool_keys: &[String],
-    preflight_only: bool,
-) -> Result<(), AppError> {
-    let configured_mode = store.get_setting("sync_mode").map_err(AppError::db)?;
+) -> Result<HashSet<(String, String)>, AppError> {
+    apply_add(store, skill_ids, tool_keys, false)
+}
+
+fn selected_deployment_adapters(
+    store: &SkillStore,
+    tool_keys: &[String],
+) -> HashMap<String, tool_adapters::ToolAdapter> {
     let disabled = tool_service::get_disabled_tools(store);
 
     let mut adapters: HashMap<String, tool_adapters::ToolAdapter> = HashMap::new();
@@ -1734,6 +1766,17 @@ fn apply_add(
         }
         adapters.insert(key.clone(), adapter);
     }
+    adapters
+}
+
+fn apply_add(
+    store: &SkillStore,
+    skill_ids: &[String],
+    tool_keys: &[String],
+    preflight_only: bool,
+) -> Result<HashSet<(String, String)>, AppError> {
+    let configured_mode = store.get_setting("sync_mode").map_err(AppError::db)?;
+    let adapters = selected_deployment_adapters(store, tool_keys);
 
     // Plan every pair up front, then refuse the whole batch if any one of them
     // would destroy something (#363, expectation 4). Not a rollback — a
@@ -1858,11 +1901,11 @@ fn apply_add(
         return Err(AppError::target_conflict(summary, conflicts));
     }
     if preflight_only {
-        return Ok(());
+        return Ok(HashSet::new());
     }
 
     let mut synced = 0usize;
-    let mut failed = 0usize;
+    let mut failed = HashSet::new();
     let mut left = 0usize;
     for pair in &plan {
         let PlannedPair {
@@ -1918,13 +1961,13 @@ fn apply_add(
                     log::warn!(
                         "apply_skills_to_tools: failed to insert target for skill {skill_id} / {tool_key}: {e}"
                     );
-                    failed += 1;
+                    failed.insert((skill_id.clone(), tool_key.clone()));
                 } else {
                     synced += 1;
                 }
             }
             Err(e) => {
-                failed += 1;
+                failed.insert((skill_id.clone(), tool_key.clone()));
                 log::warn!(
                     "apply_skills_to_tools: failed to sync skill {skill_id} ({}) to {}: {e}",
                     skill.name,
@@ -1935,11 +1978,12 @@ fn apply_add(
     }
 
     log::info!(
-        "apply_skills_to_tools(Add): skills={} tools={} synced={synced} left={left} failed={failed}",
+        "apply_skills_to_tools(Add): skills={} tools={} synced={synced} left={left} failed={}",
         skill_ids.len(),
         adapters.len(),
+        failed.len(),
     );
-    Ok(())
+    Ok(failed)
 }
 
 /// `force` deletes copies that hold content the library lacks; without it the
@@ -2109,6 +2153,24 @@ mod sync_desired_targets_tests {
     use crate::core::skill_store::{SkillRecord, SkillStore, SkillTargetRecord};
     use std::fs;
     use tempfile::tempdir;
+
+    #[test]
+    fn only_recursive_agents_read_skills_in_categories() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let category = root.join("writing");
+        fs::create_dir(&category).unwrap();
+        let mut memo = HashMap::new();
+        let adapters = tool_adapters::default_tool_adapters();
+        for name in ["hermes", "codex"] {
+            let agent = adapters.iter().find(|adapter| adapter.key == name).unwrap();
+            assert!(deployed_place(agent, root, &root.join("demo"), &mut memo));
+            assert_eq!(
+                deployed_place(agent, root, &category.join("demo"), &mut memo),
+                name == "hermes"
+            );
+        }
+    }
 
     /// Two adapters can point at the same skills directory — `amp` and
     /// `replit` both deploy to `~/.config/agents/skills`, and `kimi` did too
