@@ -2299,7 +2299,8 @@ fn display_targets(store: &SkillStore, targets: Vec<SkillTargetRecord>) -> Vec<T
     targets
         .into_iter()
         .map(|target| TargetDto {
-            in_reading_place: places.contains(&target.id),
+            in_reading_place: places.contains(&target.id)
+                && Path::new(&target.target_path).try_exists().unwrap_or(true),
             id: target.id,
             skill_id: target.skill_id,
             tool: target.tool,

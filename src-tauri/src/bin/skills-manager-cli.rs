@@ -5132,7 +5132,19 @@ mod tests {
         point_test_agent_at(&store, &alias);
         assert_eq!(run(true), 0);
         assert_eq!(run(false), 0);
-        assert_eq!(fs::read_to_string(notes).unwrap(), "local");
+        assert_eq!(fs::read_to_string(&notes).unwrap(), "local");
+        let displayed = || {
+            app_lib::commands::skills::managed_skill_by_id(&store, "skill-demo")
+                .unwrap()
+                .targets[0]
+                .in_reading_place
+        };
+        assert!(displayed());
+        fs::rename(root.join("demo"), tmp.path().join("saved")).unwrap();
+        assert!(!displayed());
+        assert_eq!(run(false), 1);
+        assert!(displayed());
+        assert_eq!(fs::read_to_string(tmp.path().join("saved/notes.md")).unwrap(), "local");
     }
 
     #[cfg(unix)]
@@ -5191,6 +5203,8 @@ mod tests {
         fs::set_permissions(&root, permissions).unwrap();
         assert!(skill.is_err() && preset.is_err(), "{skill:?} {preset:?}");
         assert!(!target.exists());
+        let dto = app_lib::commands::skills::managed_skill_by_id(&store, "skill-demo").unwrap();
+        assert!(!dto.targets[0].in_reading_place);
         assert_eq!(store.list_audit(None).unwrap().len(), before);
         assert_eq!(deploy(true).unwrap().changed_pairs, 1);
         assert_eq!(deploy(false).unwrap().changed_pairs, 1);
