@@ -49,13 +49,13 @@ import { CSS } from "@dnd-kit/utilities";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { getVersion } from "@tauri-apps/api/app";
-import { openUrl } from "@tauri-apps/plugin-opener";
+import { openUrl } from "../lib/openUrl";
 import { listen } from "@tauri-apps/api/event";
 import { writeText as clipboardWriteText } from "@tauri-apps/plugin-clipboard-manager";
 import { check as checkUpdater } from "@tauri-apps/plugin-updater";
 import { open as dialogOpen, confirm as dialogConfirm } from "@tauri-apps/plugin-dialog";
 import { useNavigate } from "react-router-dom";
-import { cn, compactHomePath } from "../utils";
+import { cn, compactHomePath, formatList } from "../utils";
 import { useApp } from "../context/AppContext";
 import { useThemeContext } from "../context/ThemeContext";
 import { AgentIcon } from "../components/AgentIcon";
@@ -66,6 +66,7 @@ import { loadChangelog, selectWhatsNew, type ChangelogEntry } from "../lib/chang
 import * as api from "../lib/tauri";
 import { applyTextSize } from "../lib/textScale";
 import { getErrorMessage } from "../lib/error";
+import { alsoReadBy } from "../lib/sharedFolders";
 import { IS_MACOS, IS_WINDOWS } from "../lib/platform";
 import type { Theme } from "../hooks/useTheme";
 
@@ -220,6 +221,7 @@ export function Settings() {
     if (!editingPathKey || !editingPathValue.trim()) return;
     try {
       await api.setCustomToolPath(editingPathKey, editingPathValue.trim());
+      // What is deployed is judged by the folder the agent reads.
       await Promise.all([refreshTools(), refreshManagedSkills()]);
       toast.success(t("settings.pathSaved"));
     } catch (e) {
@@ -260,6 +262,7 @@ export function Settings() {
   const handleResetPath = async (key: string) => {
     try {
       await api.resetCustomToolPath(key);
+      // What is deployed is judged by the folder the agent reads.
       await Promise.all([refreshTools(), refreshManagedSkills()]);
       toast.success(t("settings.pathReset"));
     } catch {
@@ -408,7 +411,7 @@ export function Settings() {
 
   const handleRefresh = async () => {
     setRefreshing(true);
-    await Promise.all([refreshTools(), refreshManagedSkills()]);
+    await refreshTools();
     setRefreshing(false);
     toast.success(t("common.success"));
   };
@@ -1075,6 +1078,25 @@ export function Settings() {
             )}
           </div>
         )}
+
+        {/* Shared directories (#696): what else this agent reads, and who else reads its dir. */}
+        {(agent.also_reads.length > 0 || agent.read_by.length > 0) && (() => {
+          const text = [
+            agent.also_reads.length > 0 &&
+              t("settings.alsoReads", {
+                paths: formatList(agent.also_reads.map(compactHomePath), i18n.language),
+              }),
+            agent.read_by.length > 0 &&
+              t("settings.readBy", { agents: formatList(alsoReadBy([agent.key], tools), i18n.language) }),
+          ]
+            .filter(Boolean)
+            .join(" · ");
+          return (
+            <p className="truncate text-[12px] leading-tight text-muted" title={text}>
+              {text}
+            </p>
+          );
+        })()}
 
         {/* Project-relative skills path — always rendered so every card is the
             same height, installed or not. */}

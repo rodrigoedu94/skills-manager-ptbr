@@ -24,7 +24,7 @@ function skill(id: string, presetIds: string[], deployedTo: string[] = []): Mana
     enabled: true, created_at: 0, updated_at: 0, status: "ok",
     targets: deployedTo.map((tool): SkillTarget => ({
       id: `${id}-${tool}`, skill_id: id, tool, target_path: `/agents/${tool}/${id}`,
-      in_reading_place: true, mode: "symlink", status: "ok", synced_at: 1,
+      mode: "symlink", status: "ok", synced_at: 1,
     })),
     preset_ids: presetIds, tags: [], note: "",
   };
@@ -35,6 +35,7 @@ function tool(key: string): ToolInfo {
     key, display_name: key, installed: true, skills_dir: `/agents/${key}`, enabled: true,
     is_custom: false, has_path_override: false, project_relative_skills_dir: null,
     has_project_path_override: false, category: "coding", icon: null,
+    also_reads: [], read_by: [],
   };
 }
 
@@ -114,40 +115,6 @@ describe("RestoreDeployDialog", () => {
     await render();
     expect(onClose).toHaveBeenCalled();
     expect(container.textContent).toBe("");
-  });
-
-  it("counts a record at an agent's old folder as missing", async () => {
-    // codex was pointed elsewhere after "review" was deployed to it; nothing
-    // else is missing, so the row is only offered if that record is ignored.
-    const review = skill("review", ["work"], ["codex"]);
-    review.targets[0].in_reading_place = false;
-    app.current = {
-      ...app.current,
-      managedSkills: [review],
-      tools: [{ ...tool("codex"), skills_dir: "/moved/codex" }],
-    };
-    await render();
-    await act(async () => button("codex").click());
-    await act(async () => button("mySkills.batchSyncDialog.apply").click());
-    expect(vi.mocked(api.syncSkillToTool).mock.calls).toEqual([["review", "codex"]]);
-  });
-
-  it("keeps a copy reached by alias and deploys a nested record only for the non-recursive agent", async () => {
-    const review = skill("review", ["work"], ["codex", "hermes", "claude_code"]);
-    review.targets[0].in_reading_place = false;
-    review.targets[2].target_path = "/alias/review";
-    review.targets[2].mode = "copy";
-    app.current = {
-      ...app.current,
-      managedSkills: [review],
-      tools: [tool("codex"), tool("hermes"), tool("claude_code")].map((agent) => ({ ...agent, skills_dir: "/agents" })),
-    };
-    await render();
-    expect(button("hermes").disabled).toBe(true);
-    expect(button("claude_code").disabled).toBe(true);
-    await act(async () => button("codex").click());
-    await act(async () => button("mySkills.batchSyncDialog.apply").click());
-    expect(vi.mocked(api.syncSkillToTool).mock.calls).toEqual([["review", "codex"]]);
   });
 
   it("offers the whole library by default", async () => {

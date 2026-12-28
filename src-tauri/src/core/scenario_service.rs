@@ -96,37 +96,23 @@ fn deployment_target(
         .map(|target| PathBuf::from(&target.target_path))
         // Keep the recorded place (a Hermes category, an imported folder
         // name) while the agent still reads it, spelled as recorded or not.
-        .filter(|path| deployed_place(adapter, &root, path, &mut HashMap::new()))
+        .filter(|path| {
+            deployed_place(adapter, &root, &canonical_root(&root), path, &mut HashMap::new())
+        })
         .unwrap_or_else(|| root.join(target_name))
 }
 
+/// Whether a deploy keeps a recorded place instead of writing a new one. What
+/// is shown as deployed asks the same (`deployed_records`); a different answer
+/// there would offer a deploy that then changes nothing.
 fn deployed_place(
     adapter: &tool_adapters::ToolAdapter,
     root: &Path,
+    canonical_root: &Path,
     path: &Path,
     memo: &mut HashMap<PathBuf, PathBuf>,
 ) -> bool {
-    in_reading_place(adapter, root, path) || agent_reads(adapter, &canonical_root(root), path, memo)
-}
-
-/// Location only. An edited copy still occupies its place and must be left alone by additive deploys.
-pub fn targets_in_reading_place<'a>(
-    store: &SkillStore,
-    rows: impl IntoIterator<Item = &'a SkillTargetRecord>,
-) -> HashSet<String> {
-    let agents: HashMap<_, _> = tool_adapters::all_tool_adapters(store)
-        .into_iter()
-        .map(|adapter| (adapter.key.clone(), (adapter.skills_dir(), adapter)))
-        .collect();
-    let mut memo = HashMap::new();
-    rows.into_iter()
-        .filter(|row| {
-            agents.get(&row.tool).is_some_and(|(root, adapter)| {
-                deployed_place(adapter, root, Path::new(&row.target_path), &mut memo)
-            })
-        })
-        .map(|row| row.id.clone())
-        .collect()
+    in_reading_place(adapter, root, path) || agent_reads(adapter, canonical_root, path, memo)
 }
 
 /// `root` resolved, for comparing with `ownership_key`s.
@@ -289,8 +275,7 @@ pub fn resync_targets_to_sync_mode(store: &SkillStore) -> Result<usize, AppError
     Ok(stale.len())
 }
 
-/// Why an undeploy refused a copy. The `manage-skills` skill tells agents
-/// what to do about a reason starting this way.
+/// Why an undeploy refused a copy.
 pub const EDITED_COPY_REASON: &str =
     "has content not in the library (it was edited, or holds files or links the library copy lacks)";
 
@@ -316,35 +301,33 @@ pub fn edited_copy_conflicts(
         .map(|t| ownership_key(Path::new(&t.target_path), &mut memo))
         .collect();
 
-    // Rows of one path decide together, as in `apply_remove`.
-    let mut by_path: Vec<(PathBuf, Vec<&str>, Vec<&str>)> = Vec::new();
+    // Rows of one place decide together, as in `apply_remove`.
+    let mut by_place: Vec<(PathBuf, Vec<&SkillTargetRecord>)> = Vec::new();
     for row in &doomed {
-        let path = PathBuf::from(&row.target_path);
-        match by_path.iter_mut().find(|(p, _, _)| *p == path) {
-            Some((_, modes, ids)) => {
-                modes.push(&row.mode);
-                ids.push(&row.skill_id);
-            }
-            None => by_path.push((path, vec![&row.mode], vec![&row.skill_id])),
+        let place = ownership_key(Path::new(&row.target_path), &mut memo);
+        match by_place.iter_mut().find(|(p, _)| *p == place) {
+            Some((_, rows)) => rows.push(row),
+            None => by_place.push((place, vec![row])),
         }
     }
 
     let mut conflicts = Vec::new();
-    for (path, mut modes, mut ids) in by_path {
-        modes.sort_unstable();
-        modes.dedup();
+    for (place, rows) in by_place {
+        let path = PathBuf::from(&rows[0].target_path);
         // Conflicting records keep the object anyway, and only a copy can
         // hold edits.
-        if modes != ["copy"] || still_used.contains(&ownership_key(&path, &mut memo)) {
+        if rows.iter().any(|row| row.mode != "copy")
+            || still_used.contains(&place)
+        {
             continue;
         }
-        ids.sort_unstable();
-        ids.dedup();
-        let source = match ids.as_slice() {
-            [id] => library_source(store, id),
-            _ => None,
-        };
-        let reason = match sync_engine::is_edited_copy(&path, "copy", source.as_deref()) {
+        let source = one_skill(&rows).and_then(|id| library_source(store, id));
+        let reason = match sync_engine::is_edited_copy(
+            &path,
+            "copy",
+            source.as_deref(),
+            &recorded_hashes(&rows),
+        ) {
             Ok(false) => continue,
             Ok(true) => EDITED_COPY_REASON.to_string(),
             Err(e) => format!("cannot be compared with the library ({e})"),
@@ -384,6 +367,145 @@ pub fn refuse_edited_copies(
             .join("; ")
     );
     Err(AppError::target_conflict(summary, conflicts))
+}
+
+/// A deployment in a folder that agents outside the undeploy use too.
+pub struct SharedFolder {
+    pub path: String,
+    /// The others that read it now, so would lose the skill with it.
+    pub readers: Vec<String>,
+    /// `readers`, and those that only have a record there.
+    pub others: Vec<String>,
+    /// The records of others there, which have to go with the folder.
+    pub recorded: Vec<SkillTargetRecord>,
+}
+
+/// The folders an undeploy of `skill_ids × tool_keys` cannot take from these
+/// agents alone. Disabled agents count: they still read their folder.
+///
+/// A deployment recorded for another agent only counts when it is in a named
+/// agent's own folder. One in a folder it merely scans as well does not: taking
+/// the skill from its own folder is still a removal of its own.
+pub fn shared_folders(
+    store: &SkillStore,
+    skill_ids: &[String],
+    tool_keys: &[String],
+) -> Result<Vec<SharedFolder>, AppError> {
+    let rows = store.get_all_targets().map_err(AppError::db)?;
+    let agents: Vec<_> = tool_adapters::all_tool_adapters(store)
+        .into_iter()
+        .filter(|adapter| adapter.is_installed())
+        .collect();
+    let mut memo = HashMap::new();
+    let mut folders: Vec<SharedFolder> = Vec::new();
+    for row in &rows {
+        if !skill_ids.contains(&row.skill_id)
+            || folders.iter().any(|folder| folder.path == row.target_path)
+            || std::fs::symlink_metadata(&row.target_path).is_err()
+        {
+            continue;
+        }
+        let place = ownership_key(Path::new(&row.target_path), &mut memo);
+        let readers = readers_of(&agents, &place);
+        let recorded: Vec<SkillTargetRecord> = rows
+            .iter()
+            .filter(|other| {
+                other.skill_id == row.skill_id
+                    && !tool_keys.contains(&other.tool)
+                    && ownership_key(Path::new(&other.target_path), &mut memo) == place
+            })
+            .cloned()
+            .collect();
+        let concerned = if tool_keys.contains(&row.tool) {
+            // An agent that has moved away while another keeps the folder: only
+            // a record goes, nobody loses anything.
+            readers.contains(&row.tool) || recorded.is_empty()
+        } else {
+            agents.iter().any(|agent| {
+                tool_keys.contains(&agent.key)
+                    && in_reading_place(agent, &canonical_root(&agent.skills_dir()), &place)
+            })
+        };
+        if !concerned {
+            continue;
+        }
+        let readers: Vec<String> =
+            readers.into_iter().filter(|key| !tool_keys.contains(key)).collect();
+        let mut others: Vec<String> = recorded.iter().map(|other| other.tool.clone()).collect();
+        others.extend(readers.iter().cloned());
+        others.sort();
+        others.dedup();
+        if !others.is_empty() {
+            folders.push(SharedFolder {
+                path: row.target_path.clone(),
+                readers,
+                others,
+                recorded,
+            });
+        }
+    }
+    Ok(folders)
+}
+
+/// The agents that find a skill at `place` (an `ownership_key`), in their own
+/// folder or in one they also scan (`~/.agents/skills`).
+fn readers_of(agents: &[tool_adapters::ToolAdapter], place: &Path) -> Vec<String> {
+    agents
+        .iter()
+        .filter(|agent| {
+            agent
+                .all_scan_dirs()
+                .iter()
+                .any(|root| in_reading_place(agent, &canonical_root(root), place))
+        })
+        .map(|agent| agent.key.clone())
+        .collect()
+}
+
+/// The other `agents` that read the folder `adapter` deploys into.
+pub fn read_by(
+    agents: &[tool_adapters::ToolAdapter],
+    adapter: &tool_adapters::ToolAdapter,
+) -> Vec<String> {
+    let mut readers = readers_of(agents, &canonical_root(&adapter.skills_dir()).join("skill"));
+    readers.retain(|key| *key != adapter.key);
+    readers
+}
+
+/// Refuse an undeploy that would take a skill from agents it does not name.
+/// `folders` are the paths and the other agents that read them.
+pub fn shared_folder_refusal(folders: Vec<(String, Vec<String>)>) -> AppError {
+    let conflicts: Vec<TargetConflictDetail> = folders
+        .into_iter()
+        .map(|(path, others)| TargetConflictDetail {
+            path,
+            reason: format!("is also read by {}", others.join(", ")),
+        })
+        .collect();
+    let summary = conflicts
+        .iter()
+        .map(|c| format!("{} {}", c.path, c.reason))
+        .collect::<Vec<_>>()
+        .join("; ");
+    AppError::target_conflict(
+        format!(
+            "Refusing to undeploy: other agents would lose the skill too. Nothing was changed. \
+             {summary}. Tell the user which agents; if they agree, --shared removes it for all of them"
+        ),
+        conflicts,
+    )
+}
+
+/// The skill all of `rows` deploy, or `None` when they name several: such a
+/// path has no single library directory to be compared with.
+fn one_skill<'a>(rows: &[&'a SkillTargetRecord]) -> Option<&'a str> {
+    let first = rows.first()?.skill_id.as_str();
+    rows.iter().all(|row| row.skill_id == first).then_some(first)
+}
+
+/// The content hashes `rows` recorded for the copy they name.
+pub fn recorded_hashes<'a>(rows: &[&'a SkillTargetRecord]) -> Vec<&'a str> {
+    rows.iter().filter_map(|row| row.source_hash.as_deref()).collect()
 }
 
 /// The library directory a copy of `skill_id` is compared with before an
@@ -629,6 +751,63 @@ pub(crate) fn live_records(
         .collect()
 }
 
+/// The records whose deployment is really there: the library's link (or, for a
+/// copy, a real directory) is on disk, where the agent reads it now. This is
+/// what "deployed" means to the user, so everything that shows or counts
+/// deployments asks here. Deciding what may be written or removed does not: a
+/// record left out here still protects its folder.
+///
+/// A disabled agent's deployments count, since its folder is unchanged. So do
+/// those of an agent that no longer exists (a removed custom agent), or nothing
+/// could offer to undeploy them. A target that cannot be inspected keeps its
+/// record's word: "could not look" is not "gone".
+pub fn deployed_records(
+    store: &SkillStore,
+    rows: Vec<SkillTargetRecord>,
+) -> Result<Vec<SkillTargetRecord>, AppError> {
+    let sources: HashMap<String, PathBuf> = store
+        .get_all_skills()
+        .map_err(AppError::db)?
+        .into_iter()
+        .map(|skill| (skill.id, PathBuf::from(skill.central_path)))
+        .collect();
+    let agents: HashMap<String, (tool_adapters::ToolAdapter, PathBuf, PathBuf)> =
+        tool_adapters::all_tool_adapters(store)
+            .into_iter()
+            .map(|adapter| {
+                let root = adapter.skills_dir();
+                let canonical = canonical_root(&root);
+                (adapter.key.clone(), (adapter, root, canonical))
+            })
+            .collect();
+    let mut memo = HashMap::new();
+    Ok(rows
+        .into_iter()
+        .filter(|row| {
+            let path = Path::new(&row.target_path);
+            let on_disk = match sync_engine::classify_target(
+                path,
+                sources.get(&row.skill_id).map(PathBuf::as_path),
+            ) {
+                Ok(sync_engine::TargetState::LinkToSource) => true,
+                Ok(sync_engine::TargetState::RealDir) => row.mode == "copy",
+                Ok(_) => false,
+                Err(e) => {
+                    log::warn!("Cannot check the deployment at {}: {e}", row.target_path);
+                    true
+                }
+            };
+            row.status == "ok"
+                && on_disk
+                && agents
+                    .get(&row.tool)
+                    .map_or(true, |(adapter, root, canonical)| {
+                        deployed_place(adapter, root, canonical, path, &mut memo)
+                    })
+        })
+        .collect())
+}
+
 /// Which `(skill, tool)` records name each directory, by `ownership_key`. Asked
 /// before an old deployment path is released: every record counts, not only
 /// the targets of this run (`skills sync --tool` filters those), and records
@@ -708,9 +887,9 @@ impl RecordedDirs {
 /// (symlinked ancestor, `..`) still counts as evidence about the same object.
 struct PathEvidence {
     memo: HashMap<PathBuf, PathBuf>,
-    /// `(skill_id, tool, mode, live)` of every row, by the directory entry it
-    /// names (`live_records`).
-    rows: HashMap<PathBuf, Vec<(String, String, String, bool)>>,
+    /// Every row and whether it is live (`live_records`), by the directory
+    /// entry it names.
+    rows: HashMap<PathBuf, Vec<(SkillTargetRecord, bool)>>,
     /// What this run itself wrote, as `(skill_id, mode)`. It outranks the
     /// rows: they describe the previous deployment, this describes what is on
     /// disk right now, and preferring them would make the second agent on a
@@ -731,46 +910,22 @@ enum Evidence {
     /// its row to rewrite the directory would undo that (H review, item 1).
     Borrowed(String),
     /// Only dormant rows of other agents (`live_records`): the agent that
-    /// wrote the directory no longer reads it, so nobody's skip check guards
-    /// the edits in it. Adopts like `Borrowed`; the batch replaces it only
-    /// when it holds exactly the library's content.
+    /// wrote the directory no longer reads it. Adopts like `Borrowed`; the
+    /// batch replaces a copy, never a link.
     Dormant(String),
     /// Nothing vouches for the object.
     Unvouched,
-}
-
-impl Evidence {
-    /// What the batch deploy may replace: the user selected these pairs and
-    /// confirmed the batch, so an agreeing row of a live agent authorizes
-    /// replacement. A dormant one only for a copy that is exactly the
-    /// library's (`copy_is_unedited`, which counts any change as an edit).
-    fn batch_mode(&self, source: &Path, target: &Path) -> Option<&str> {
-        match self {
-            Evidence::Own(mode) | Evidence::Borrowed(mode) => Some(mode),
-            Evidence::Dormant(mode)
-                if mode == "copy"
-                    && matches!(sync_engine::copy_is_unedited(target, source), Ok(true)) =>
-            {
-                Some(mode)
-            }
-            Evidence::Dormant(_) | Evidence::Unvouched => None,
-        }
-    }
 }
 
 impl PathEvidence {
     fn new(store: &SkillStore, rows: &[SkillTargetRecord]) -> Self {
         let live = live_records(store, rows);
         let mut memo = HashMap::new();
-        let mut by_key: HashMap<PathBuf, Vec<(String, String, String, bool)>> = HashMap::new();
+        let mut by_key: HashMap<PathBuf, Vec<(SkillTargetRecord, bool)>> = HashMap::new();
         for row in rows {
             let key = ownership_key(Path::new(&row.target_path), &mut memo);
-            by_key.entry(key).or_default().push((
-                row.skill_id.clone(),
-                row.tool.clone(),
-                row.mode.clone(),
-                live.contains(&(row.skill_id.clone(), row.tool.clone())),
-            ));
+            let live = live.contains(&(row.skill_id.clone(), row.tool.clone()));
+            by_key.entry(key).or_default().push((row.clone(), live));
         }
         Self {
             memo,
@@ -791,12 +946,12 @@ impl PathEvidence {
         let Some(rows) = self.rows.get(&key) else {
             return Evidence::Unvouched;
         };
-        let Some((_, _, first_mode, _)) = rows.first() else {
+        let Some((SkillTargetRecord { mode: first_mode, .. }, _)) = rows.first() else {
             return Evidence::Unvouched;
         };
         if !rows
             .iter()
-            .all(|(owner, _, mode, _)| owner == skill_id && mode == first_mode)
+            .all(|(row, _)| row.skill_id == skill_id && row.mode == *first_mode)
         {
             return Evidence::Unvouched;
         }
@@ -805,14 +960,70 @@ impl PathEvidence {
         // someone else's folder under the recorded name.
         if rows
             .iter()
-            .any(|(_, row_tool, _, live)| row_tool == tool && *live)
+            .any(|(row, live)| row.tool == tool && *live)
         {
             Evidence::Own(first_mode.clone())
-        } else if rows.iter().any(|(_, _, _, live)| *live) {
+        } else if rows.iter().any(|(_, live)| *live) {
             Evidence::Borrowed(first_mode.clone())
         } else {
             Evidence::Dormant(first_mode.clone())
         }
+    }
+
+    /// What a deploy does with `target`.
+    fn step(&mut self, skill_id: &str, tool: &str, source: &Path, target: &Path) -> DeployStep {
+        match self.judge(skill_id, tool, target) {
+            Evidence::Own(mode) if self.is_edited(&mode, source, target) => DeployStep::Keep,
+            Evidence::Own(mode) => DeployStep::Write(Some(mode)),
+            Evidence::Borrowed(mode) | Evidence::Dormant(mode)
+                if copy_matches_library(&mode, source, target) =>
+            {
+                DeployStep::Adopt(mode)
+            }
+            // A link to the source, or nothing at all, is still written: neither
+            // destroys anything. Anything else is refused, as it always was.
+            Evidence::Borrowed(_) | Evidence::Dormant(_) | Evidence::Unvouched => {
+                DeployStep::Write(None)
+            }
+        }
+    }
+
+    /// [`PathEvidence::step`] in a batch. The user selected these pairs and
+    /// confirmed the batch, so an agreeing row of another agent authorizes
+    /// replacing an unedited copy, and one of a live agent a link too.
+    fn batch_step(
+        &mut self,
+        skill_id: &str,
+        tool: &str,
+        source: &Path,
+        target: &Path,
+    ) -> DeployStep {
+        let evidence = self.judge(skill_id, tool, target);
+        let mode = match &evidence {
+            Evidence::Own(mode) | Evidence::Borrowed(mode) => mode,
+            Evidence::Dormant(mode) if mode == "copy" => mode,
+            Evidence::Dormant(_) | Evidence::Unvouched => return DeployStep::Write(None),
+        };
+        if !self.is_edited(mode, source, target) {
+            DeployStep::Write(Some(mode.clone()))
+        } else if matches!(evidence, Evidence::Own(_)) {
+            DeployStep::Keep
+        } else {
+            DeployStep::Write(None)
+        }
+    }
+
+    /// Whether the rows naming `target` recorded a copy that was edited since.
+    /// One that cannot be compared counts as edited.
+    fn is_edited(&mut self, mode: &str, source: &Path, target: &Path) -> bool {
+        let key = ownership_key(target, &mut self.memo);
+        let rows: Vec<&SkillTargetRecord> =
+            self.rows.get(&key).into_iter().flatten().map(|(row, _)| row).collect();
+        sync_engine::is_edited_copy(target, mode, Some(source), &recorded_hashes(&rows))
+            .unwrap_or_else(|e| {
+                log::warn!("Cannot tell whether {} was edited: {e}", target.display());
+                true
+            })
     }
 
     fn wrote(&mut self, skill_id: &str, target: &Path, mode: sync_engine::SyncMode) {
@@ -836,7 +1047,6 @@ impl PathEvidence {
     }
 }
 
-/// What a deploy outside the batch does with [`PathEvidence::judge`]'s answer.
 enum DeployStep {
     /// Write, replacing only what this recorded mode authorizes (`None`:
     /// nothing of the user's may be destroyed).
@@ -844,22 +1054,9 @@ enum DeployStep {
     /// The directory already holds exactly the library's content and another
     /// agent sharing it recorded it: add this agent's row, touch nothing.
     Adopt(String),
-}
-
-fn deploy_step(evidence: Evidence, source: &Path, target: &Path) -> DeployStep {
-    match evidence {
-        Evidence::Own(mode) => DeployStep::Write(Some(mode)),
-        Evidence::Borrowed(mode) | Evidence::Dormant(mode)
-            if copy_matches_library(&mode, source, target) =>
-        {
-            DeployStep::Adopt(mode)
-        }
-        // A link to the source, or nothing at all, is still written: neither
-        // destroys anything. Anything else is refused, as it always was.
-        Evidence::Borrowed(_) | Evidence::Dormant(_) | Evidence::Unvouched => {
-            DeployStep::Write(None)
-        }
-    }
+    /// This agent's own copy, edited since it was deployed. It is there, and
+    /// deploying never overwrites an edit: touch nothing.
+    Keep,
 }
 
 /// Whether a borrowed copy-mode directory holds exactly the library's content,
@@ -1026,8 +1223,9 @@ pub fn sync_desired_targets(
         // This agent's own row is what lets us replace a copy-mode directory;
         // another agent's row on a shared directory only lets us adopt an
         // identical copy. Anything else must be left alone (#363, `PathEvidence`).
-        let recorded_mode = match deploy_step(
-            evidence.judge(&desired.skill_id, &desired.tool, &desired.target),
+        let recorded_mode = match evidence.step(
+            &desired.skill_id,
+            &desired.tool,
             &desired.source,
             &desired.target,
         ) {
@@ -1048,6 +1246,10 @@ pub fn sync_desired_targets(
                 }
                 recorded.added(&desired.target, &desired.skill_id, &desired.tool);
                 synced_count += 1;
+                continue;
+            }
+            DeployStep::Keep => {
+                skipped_count += 1;
                 continue;
             }
         };
@@ -1145,13 +1347,14 @@ pub fn preflight_scenario_sync_targets(
             });
             continue;
         }
-        let recorded_mode = match deploy_step(
-            evidence.judge(&desired.skill_id, &desired.tool, &desired.target),
+        let recorded_mode = match evidence.step(
+            &desired.skill_id,
+            &desired.tool,
             &desired.source,
             &desired.target,
         ) {
             DeployStep::Write(mode) => mode,
-            DeployStep::Adopt(_) => continue,
+            DeployStep::Adopt(_) | DeployStep::Keep => continue,
         };
         match sync_engine::preflight_replace(
             &desired.source,
@@ -1272,6 +1475,7 @@ pub fn unsync_obsolete_scenario_targets(
                 &path,
                 &target.mode,
                 library_source(store, skill_id).as_deref(),
+                &recorded_hashes(&[&target]),
             );
         }
         if let Err(e) = store.delete_target(skill_id, &target.tool) {
@@ -1390,11 +1594,7 @@ pub fn deploy_skill_to_enabled_agents(
         }
         // As in `sync_desired_targets`: another agent sharing this
         // skills directory may hold a row that lets us adopt it.
-        let recorded_mode = match deploy_step(
-            evidence.judge(skill_id, &adapter.key, &target),
-            &source,
-            &target,
-        ) {
+        let recorded_mode = match evidence.step(skill_id, &adapter.key, &source, &target) {
             DeployStep::Write(mode) => mode,
             DeployStep::Adopt(mode) => {
                 let record = adopted_target_record(
@@ -1411,6 +1611,7 @@ pub fn deploy_skill_to_enabled_agents(
                 recorded.added(&target, skill_id, &adapter.key);
                 continue;
             }
+            DeployStep::Keep => continue,
         };
         match sync_engine::sync_skill(
             &source,
@@ -1620,8 +1821,7 @@ pub fn sync_single_skill_to_tool(
         DeployIntent::AdoptExisting(_) => DeployStep::Write(None),
         DeployIntent::Managed => {
             let all_targets = store.get_all_targets().map_err(AppError::db)?;
-            let evidence = PathEvidence::new(store, &all_targets).judge(skill_id, tool, &target);
-            deploy_step(evidence, &source, &target)
+            PathEvidence::new(store, &all_targets).step(skill_id, tool, &source, &target)
         }
     };
     let recorded_mode = match step {
@@ -1631,10 +1831,7 @@ pub fn sync_single_skill_to_tool(
                 adopted_target_record(skill_id, tool, &target, mode, skill.content_hash.clone());
             return store.insert_target(&record).map_err(AppError::db);
         }
-    };
-    let policy = match intent {
-        DeployIntent::AdoptExisting(_) => sync_engine::ReplacePolicy::UserConfirmed,
-        DeployIntent::Managed => replace_policy(recorded_mode.as_deref()),
+        DeployStep::Keep => return Ok(()),
     };
     if matches!(intent, DeployIntent::AdoptExisting(_)) {
         // The directory at `target` may still be the import source of the very
@@ -1657,6 +1854,10 @@ pub fn sync_single_skill_to_tool(
             return Ok(());
         }
     }
+    let policy = match intent {
+        DeployIntent::AdoptExisting(_) => sync_engine::ReplacePolicy::UserConfirmed,
+        DeployIntent::Managed => replace_policy(recorded_mode.as_deref()),
+    };
     let actual_mode = sync_engine::sync_skill(&source, &target, mode, policy).map_err(AppError::io)?;
 
     let now = chrono::Utc::now().timestamp_millis();
@@ -1714,10 +1915,23 @@ pub fn apply_skills_to_tools(
         refuse_edited_copies(store, skill_ids, tool_keys)?;
     }
     match mode {
-        BatchApplyMode::Add => deploy_skills_to_tools(store, skill_ids, tool_keys).map(drop),
+        BatchApplyMode::Add => add_skills_to_tools(store, skill_ids, tool_keys).map(|_| ()),
         BatchApplyMode::Remove => apply_remove(store, skill_ids, tool_keys, false),
         BatchApplyMode::ForceRemove => apply_remove(store, skill_ids, tool_keys, true),
     }
+}
+
+/// A (skill id, agent key) pair a batch wrote, or failed to.
+pub type WrittenPair = (String, String, Result<(), AppError>);
+
+/// [`BatchApplyMode::Add`], returning what was written. A pair that is not
+/// listed was there already.
+pub fn add_skills_to_tools(
+    store: &SkillStore,
+    skill_ids: &[String],
+    tool_keys: &[String],
+) -> Result<Vec<WrittenPair>, AppError> {
+    apply_add(store, skill_ids, tool_keys, false)
 }
 
 /// Check the same targets and ownership rules as batch deployment without writing.
@@ -1729,22 +1943,16 @@ pub fn preflight_add_skills_to_tools(
     if skill_ids.is_empty() || tool_keys.is_empty() {
         return Ok(());
     }
-    apply_add(store, skill_ids, tool_keys, true).map(drop)
+    apply_add(store, skill_ids, tool_keys, true).map(|_| ())
 }
 
-/// Pairs whose write or record failed. Their previous record can still say "ok".
-pub fn deploy_skills_to_tools(
+fn apply_add(
     store: &SkillStore,
     skill_ids: &[String],
     tool_keys: &[String],
-) -> Result<HashSet<(String, String)>, AppError> {
-    apply_add(store, skill_ids, tool_keys, false)
-}
-
-fn selected_deployment_adapters(
-    store: &SkillStore,
-    tool_keys: &[String],
-) -> HashMap<String, tool_adapters::ToolAdapter> {
+    preflight_only: bool,
+) -> Result<Vec<WrittenPair>, AppError> {
+    let configured_mode = store.get_setting("sync_mode").map_err(AppError::db)?;
     let disabled = tool_service::get_disabled_tools(store);
 
     let mut adapters: HashMap<String, tool_adapters::ToolAdapter> = HashMap::new();
@@ -1766,17 +1974,6 @@ fn selected_deployment_adapters(
         }
         adapters.insert(key.clone(), adapter);
     }
-    adapters
-}
-
-fn apply_add(
-    store: &SkillStore,
-    skill_ids: &[String],
-    tool_keys: &[String],
-    preflight_only: bool,
-) -> Result<HashSet<(String, String)>, AppError> {
-    let configured_mode = store.get_setting("sync_mode").map_err(AppError::db)?;
-    let adapters = selected_deployment_adapters(store, tool_keys);
 
     // Plan every pair up front, then refuse the whole batch if any one of them
     // would destroy something (#363, expectation 4). Not a rollback — a
@@ -1849,29 +2046,32 @@ fn apply_add(
     // Shared skills directories: a row of another agent on the same path
     // vouches for it, see `PathEvidence`.
     let mut evidence = PathEvidence::new(store, &existing_targets);
-    let mut preflighted: HashSet<&Path> = HashSet::new();
     for pair in &plan {
-        if !preflighted.insert(pair.target.as_path()) {
+        let DeployStep::Write(recorded_mode) =
+            evidence.batch_step(&pair.skill.id, &pair.tool_key, &pair.source, &pair.target)
+        else {
             continue;
-        }
+        };
         if let Err(e) = sync_engine::preflight_replace(
             &pair.source,
             &pair.target,
             pair.mode,
-            replace_policy(
-                evidence
-                    .judge(&pair.skill.id, &pair.tool_key, &pair.target)
-                    .batch_mode(&pair.source, &pair.target),
-            ),
+            replace_policy(recorded_mode.as_deref()),
         ) {
             // Keep the refusal's own path and reason: the caller may be an
             // agent that has to name the directory in the way and offer the
             // way out, which a flattened sentence cannot support.
             match e.downcast_ref::<sync_engine::ReplaceRefused>() {
-                Some(refused) => conflicts.push(TargetConflictDetail {
-                    path: refused.target.display().to_string(),
-                    reason: refused.reason.to_string(),
-                }),
+                // Agents sharing a folder are refused for the same path.
+                Some(refused) => {
+                    let path = refused.target.display().to_string();
+                    if !conflicts.iter().any(|c| c.path == path) {
+                        conflicts.push(TargetConflictDetail {
+                            path,
+                            reason: refused.reason.to_string(),
+                        });
+                    }
+                }
                 // Failing to even inspect the target (permissions, a broken
                 // mount) is an IO problem. Reporting it as a conflict would
                 // tell the caller to adopt or move content that may not exist.
@@ -1901,11 +2101,10 @@ fn apply_add(
         return Err(AppError::target_conflict(summary, conflicts));
     }
     if preflight_only {
-        return Ok(HashSet::new());
+        return Ok(Vec::new());
     }
 
-    let mut synced = 0usize;
-    let mut failed = HashSet::new();
+    let mut written: Vec<WrittenPair> = Vec::new();
     let mut left = 0usize;
     for pair in &plan {
         let PlannedPair {
@@ -1936,12 +2135,17 @@ fn apply_add(
                 continue;
             }
         }
-        let recorded = evidence.judge(skill_id, tool_key, target);
-        match sync_engine::sync_skill(
+        let DeployStep::Write(recorded_mode) =
+            evidence.batch_step(skill_id, tool_key, source, target)
+        else {
+            left += 1;
+            continue;
+        };
+        let outcome = match sync_engine::sync_skill(
             source,
             target,
             *mode,
-            replace_policy(recorded.batch_mode(source, target)),
+            replace_policy(recorded_mode.as_deref()),
         ) {
             Ok(actual_mode) => {
                 evidence.wrote(skill_id, target, actual_mode);
@@ -1957,33 +2161,27 @@ fn apply_add(
                     last_error: None,
                     source_hash: skill.content_hash.clone(),
                 };
-                if let Err(e) = store.insert_target(&target_record) {
-                    log::warn!(
-                        "apply_skills_to_tools: failed to insert target for skill {skill_id} / {tool_key}: {e}"
-                    );
-                    failed.insert((skill_id.clone(), tool_key.clone()));
-                } else {
-                    synced += 1;
-                }
+                store.insert_target(&target_record).map_err(AppError::db)
             }
-            Err(e) => {
-                failed.insert((skill_id.clone(), tool_key.clone()));
-                log::warn!(
-                    "apply_skills_to_tools: failed to sync skill {skill_id} ({}) to {}: {e}",
-                    skill.name,
-                    target.display()
-                );
-            }
+            Err(e) => Err(AppError::io(format!("{}: {e}", target.display()))),
+        };
+        if let Err(e) = &outcome {
+            log::warn!(
+                "apply_skills_to_tools: failed to deploy skill {skill_id} ({}) to {tool_key}: {e}",
+                skill.name
+            );
         }
+        written.push((skill_id.clone(), tool_key.clone(), outcome));
     }
 
     log::info!(
-        "apply_skills_to_tools(Add): skills={} tools={} synced={synced} left={left} failed={}",
+        "apply_skills_to_tools(Add): skills={} tools={} written={} left={left} failed={}",
         skill_ids.len(),
         adapters.len(),
-        failed.len(),
+        written.len(),
+        written.iter().filter(|(_, _, outcome)| outcome.is_err()).count(),
     );
-    Ok(failed)
+    Ok(written)
 }
 
 /// `force` deletes copies that hold content the library lacks; without it the
@@ -1999,19 +2197,10 @@ fn apply_remove(
     // Keep each row's recorded mode: it is the only evidence of what we put at
     // that path, and it has to survive until after the filesystem is inspected
     // (#363, expectation 5).
-    let mut to_delete: Vec<(String, String, PathBuf, String)> = Vec::new();
+    let mut to_delete: Vec<SkillTargetRecord> = Vec::new();
     for skill_id in skill_ids {
         let targets = store.get_targets_for_skill(skill_id).unwrap_or_default();
-        for target in targets {
-            if tool_set.contains(&target.tool) {
-                to_delete.push((
-                    skill_id.clone(),
-                    target.tool.clone(),
-                    PathBuf::from(&target.target_path),
-                    target.mode.clone(),
-                ));
-            }
-        }
+        to_delete.extend(targets.into_iter().filter(|t| tool_set.contains(&t.tool)));
     }
 
     if to_delete.is_empty() {
@@ -2023,11 +2212,14 @@ fn apply_remove(
     // afterwards keeps the survivor set honest if any delete failed. Reading
     // must not fail open — treating a DB error as "nothing survives" would
     // authorize removing a path another tool is still using.
-    for (skill_id, tool, _, _) in &to_delete {
+    // A record that stays keeps its files below, and the call ends in its error.
+    let mut result = Ok(());
+    for SkillTargetRecord { skill_id, tool, .. } in &to_delete {
         if let Err(e) = store.delete_target(skill_id, tool) {
             log::warn!(
                 "apply_skills_to_tools(Remove): failed to delete target record for skill {skill_id} / {tool}: {e}"
             );
+            result = Err(AppError::db(e));
         }
     }
 
@@ -2049,34 +2241,33 @@ fn apply_remove(
                 "apply_skills_to_tools(Remove): cannot verify remaining references ({e}); \
                  leaving every affected path on disk"
             );
-            return Ok(());
+            return result;
         }
     };
 
-    // One path may be claimed by several doomed rows. Their modes must agree
+    // One place may be claimed by several doomed rows, by different paths too. Their modes must agree
     // before anything is deleted: disagreement means we do not actually know
     // what we put there, and for a fix whose whole purpose is preservation,
     // ambiguous evidence has to preserve. (Taking whichever mode happens to
     // match would let a stale `copy` row authorize deleting a user directory
     // that replaced our symlink.)
-    let mut candidates: Vec<(&PathBuf, Vec<&String>, Vec<&String>)> = Vec::new();
-    let mut seen: HashMap<&PathBuf, usize> = HashMap::new();
-    for (skill_id, _, path, mode) in &to_delete {
-        match seen.get(path) {
-            Some(index) => {
-                candidates[*index].1.push(mode);
-                candidates[*index].2.push(skill_id);
-            }
+    let mut candidates: Vec<(&Path, Vec<&SkillTargetRecord>)> = Vec::new();
+    let mut seen: HashMap<PathBuf, usize> = HashMap::new();
+    for row in &to_delete {
+        let path = Path::new(&row.target_path);
+        let place = ownership_key(path, &mut key_memo);
+        match seen.get(&place) {
+            Some(index) => candidates[*index].1.push(row),
             None => {
-                seen.insert(path, candidates.len());
-                candidates.push((path, vec![mode], vec![skill_id]));
+                seen.insert(place, candidates.len());
+                candidates.push((path, vec![row]));
             }
         }
     }
 
     let mut removed = 0usize;
     let mut preserved = 0usize;
-    for (path, recorded_modes, mut skill_ids) in candidates {
+    for (path, rows) in candidates {
         if still_referenced.contains(&ownership_key(path, &mut key_memo)) {
             log::debug!(
                 "apply_skills_to_tools(Remove): keeping {} (still referenced by another target)",
@@ -2084,23 +2275,23 @@ fn apply_remove(
             );
             continue;
         }
-        let mut modes: Vec<&str> = recorded_modes.iter().map(|m| m.as_str()).collect();
+        let mut modes: Vec<&str> = rows.iter().map(|row| row.mode.as_str()).collect();
         modes.sort_unstable();
         modes.dedup();
         let outcome = match modes.as_slice() {
             [single] => {
                 // A copy is compared with its skill's library directory; rows
                 // of different skills at one path vouch for no single source.
-                skill_ids.sort_unstable();
-                skill_ids.dedup();
-                let source = match skill_ids.as_slice() {
-                    [skill_id] => library_source(store, skill_id),
-                    _ => None,
-                };
+                let source = one_skill(&rows).and_then(|id| library_source(store, id));
                 if force {
                     sync_engine::remove_recorded_deployment_anyway(path, single, source.as_deref())
                 } else {
-                    sync_engine::remove_recorded_deployment(path, single, source.as_deref())
+                    sync_engine::remove_recorded_deployment(
+                        path,
+                        single,
+                        source.as_deref(),
+                        &recorded_hashes(&rows),
+                    )
                 }
             }
             // Contradictory records: keep the object, drop the rows.
@@ -2124,11 +2315,7 @@ fn apply_remove(
                     "apply_skills_to_tools(Remove): preserving {} — no longer matches its \
                      recorded deployment ({}); removing the record only",
                     path.display(),
-                    recorded_modes
-                        .iter()
-                        .map(|m| m.as_str())
-                        .collect::<Vec<_>>()
-                        .join("/")
+                    modes.join("/")
                 );
             }
             Err(e) => {
@@ -2144,7 +2331,7 @@ fn apply_remove(
         "apply_skills_to_tools(Remove): pairs={} fs_removed={removed} preserved={preserved}",
         to_delete.len(),
     );
-    Ok(())
+    result
 }
 
 #[cfg(test)]
@@ -2154,22 +2341,24 @@ mod sync_desired_targets_tests {
     use std::fs;
     use tempfile::tempdir;
 
+    /// Codex, OpenCode and others read `~/.agents/skills` besides their own
+    /// folder, so a skill removed there is gone for them too.
     #[test]
-    fn only_recursive_agents_read_skills_in_categories() {
+    fn an_agent_reads_the_folders_it_also_scans() {
         let tmp = tempdir().unwrap();
-        let root = tmp.path();
-        let category = root.join("writing");
-        fs::create_dir(&category).unwrap();
-        let mut memo = HashMap::new();
-        let adapters = tool_adapters::default_tool_adapters();
-        for name in ["hermes", "codex"] {
-            let agent = adapters.iter().find(|adapter| adapter.key == name).unwrap();
-            assert!(deployed_place(agent, root, &root.join("demo"), &mut memo));
-            assert_eq!(
-                deployed_place(agent, root, &category.join("demo"), &mut memo),
-                name == "hermes"
-            );
+        let shared = tmp.path().join("shared");
+        fs::create_dir_all(&shared).unwrap();
+        let mut agents = tool_adapters::default_tool_adapters();
+        agents.retain(|agent| ["codex", "claude_code", "opencode"].contains(&agent.key.as_str()));
+        for agent in &mut agents {
+            agent.override_skills_dir =
+                Some(tmp.path().join(&agent.key).to_string_lossy().to_string());
+            if !agent.additional_scan_dirs.is_empty() {
+                agent.additional_scan_dirs = vec![shared.to_string_lossy().to_string()];
+            }
         }
+        let place = ownership_key(&shared.join("demo"), &mut HashMap::new());
+        assert_eq!(readers_of(&agents, &place), ["codex", "opencode"]);
     }
 
     /// Two adapters can point at the same skills directory — `amp` and
