@@ -28,6 +28,8 @@ pub struct ToolInfoDto {
     pub has_project_path_override: bool,
     pub category: ToolCategory,
     pub icon: Option<String>,
+    pub also_reads: Vec<String>,
+    pub read_by: Vec<String>,
 }
 
 static GET_TOOL_STATUS_FIRST_CALL: AtomicBool = AtomicBool::new(true);
@@ -55,6 +57,8 @@ pub async fn get_tool_status(
                 has_project_path_override: info.has_project_path_override,
                 category: info.category,
                 icon: info.icon,
+                also_reads: info.also_reads,
+                read_by: info.read_by,
             })
             .collect();
         let elapsed_ms = start.elapsed().as_millis();
@@ -824,6 +828,52 @@ mod tests {
             let targets = moved.store.get_targets_for_skill("a").unwrap();
             assert_eq!(targets.len(), 1, "{mode}");
             assert_eq!(PathBuf::from(&targets[0].target_path), moved.old_copy);
+
+            // The agent does not read the old folder, so nothing may show the
+            // skill as deployed: a preset pill would then remove it instead of
+            // adding it. Pointed back, the agent has it again.
+            assert!(deployed_tools(&moved.store).is_empty(), "{mode}: shown as deployed");
+            configure_single_custom_tool(&moved.store, &moved.old_base);
+            assert_eq!(deployed_tools(&moved.store), ["test_agent"], "{mode}");
+        }
+    }
+
+    /// The agents skill "a" is shown as deployed to.
+    fn deployed_tools(store: &SkillStore) -> Vec<String> {
+        crate::commands::skills::managed_skill_by_id(store, "a")
+            .unwrap()
+            .targets
+            .into_iter()
+            .map(|target| target.tool)
+            .collect()
+    }
+
+    /// Only what is on disk as we left it counts as deployed. A disabled
+    /// agent's folder is unchanged, and a removed agent's can still be cleaned
+    /// up, so both keep counting.
+    #[test]
+    fn a_deployment_counts_only_while_it_is_on_disk() {
+        for mode in ["copy", "symlink"] {
+            let moved = deploy_before_the_move(mode);
+            let (store, target) = (&moved.store, &moved.old_copy);
+            assert_eq!(deployed_tools(store), ["test_agent"], "{mode}");
+
+            crate::core::tool_service::set_disabled_tools(store, &["test_agent".to_string()])
+                .unwrap();
+            assert_eq!(deployed_tools(store), ["test_agent"], "{mode}: disabled");
+            crate::core::tool_service::set_custom_tools(store, &[]).unwrap();
+            assert_eq!(deployed_tools(store), ["test_agent"], "{mode}: agent removed");
+
+            sync_engine::remove_target(target).unwrap();
+            assert!(deployed_tools(store).is_empty(), "{mode}: deleted by hand");
+
+            // Something else under the same name is not our deployment.
+            if mode == "symlink" {
+                fs::create_dir_all(target).unwrap();
+            } else {
+                fs::write(target, "a file").unwrap();
+            }
+            assert!(deployed_tools(store).is_empty(), "{mode}: replaced");
         }
     }
 
@@ -911,6 +961,7 @@ mod tests {
     fn edited_copy() -> MovedTool {
         let deployed = deploy_before_the_move("copy");
         set_library_hash(&deployed);
+        fs::remove_file(deployed.old_copy.join("notes.md")).unwrap();
         deploy_active_preset(&deployed.store);
         fs::write(
             deployed.old_copy.join("SKILL.md"),
@@ -962,7 +1013,9 @@ mod tests {
             )
         }),
         ("copies after an update", |store| {
-            crate::commands::skills::resync_copy_targets(store, "a")
+            let skill = store.get_skill_by_id("a").unwrap().unwrap();
+            let unedited = crate::commands::skills::unedited_copies(store, &skill)?;
+            crate::commands::skills::resync_copy_targets(store, "a", &unedited).map(drop)
         }),
     ];
 
@@ -987,7 +1040,7 @@ mod tests {
     /// it anyway", given once they have been shown the edited copy.
     const ASKED_UNDEPLOYS: [(&str, Undeploy); 2] = [
         ("toggle off", |store, force| {
-            crate::commands::sync::unsync_skill_from_tool_internal(store, "a", "test_agent", force)
+            crate::commands::sync::remove_skill_from_tool(store, "a", "test_agent", force, &[])
         }),
         ("batch or preset removal", |store, force| {
             scenario_service::apply_skills_to_tools(
@@ -1231,11 +1284,29 @@ mod tests {
         }
     }
 
+    /// A library change reaches a copy nobody edited, and never one somebody
+    /// did.
     #[test]
-    fn a_resync_still_delivers_a_library_change() {
+    fn a_resync_delivers_a_library_change_to_an_unedited_copy_only() {
         for (name, resync) in RESYNCS {
+            let edited = edited_copy();
+            let skill = edited.store.get_skill_by_id("a").unwrap().unwrap();
+            fs::write(Path::new(&skill.central_path).join("unique.txt"), "library v2").unwrap();
+            set_library_hash(&edited);
+            let _ = resync(&edited.store);
+            assert!(copy_still_edited(&edited), "{name} overwrote the edited copy");
+            assert_eq!(
+                fs::read_to_string(edited.old_copy.join("unique.txt")).unwrap(),
+                "library",
+                "{name} wrote into the edited copy"
+            );
+            drop(edited);
+
             let deployed = edited_copy();
             let skill = deployed.store.get_skill_by_id("a").unwrap().unwrap();
+            // Undo the edit: this copy has its recorded hash again.
+            let library = Path::new(&skill.central_path);
+            fs::copy(library.join("SKILL.md"), deployed.old_copy.join("SKILL.md")).unwrap();
             fs::write(
                 Path::new(&skill.central_path).join("unique.txt"),
                 "library v2",

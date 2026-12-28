@@ -25,7 +25,7 @@ vi.mock("../lib/tauri", () => ({
 // AgentIcon reads custom-agent icons from the app context; loading the real
 // module would also start i18n, which reads settings through the tauri mock.
 vi.mock("../context/AppContext", () => ({ useOptionalApp: () => null }));
-vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn() }));
+vi.mock("../lib/openUrl", () => ({ openUrl: vi.fn() }));
 vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({ writeText: vi.fn() }));
 vi.mock("./SkillSourceDiffViewer", () => ({
   SkillSourceDiffViewer: ({ entries }: { entries: { relative_path: string }[] }) => (
@@ -67,14 +67,14 @@ function tool(key: string, installed = true, enabled = true): ToolInfo {
   return {
     key, display_name: key, installed, skills_dir: `/agents/${key}`, enabled, is_custom: false,
     has_path_override: false, project_relative_skills_dir: null, has_project_path_override: false,
-    category: "coding", icon: null,
+    category: "coding", icon: null, also_reads: [], read_by: [],
   };
 }
 
 const tools = [tool("codex"), tool("claude_code"), tool("gemini_cli", true, false), tool("opencode", false)];
 
 function target(toolKey: string): SkillTarget {
-  return { id: toolKey, skill_id: "demo", tool: toolKey, target_path: `/agents/${toolKey}/demo`, in_reading_place: true, mode: "symlink", status: "ok", synced_at: 1 };
+  return { id: toolKey, skill_id: "demo", tool: toolKey, target_path: `/agents/${toolKey}/demo`, mode: "symlink", status: "ok", synced_at: 1 };
 }
 
 // Deployed to codex, to gemini_cli (disabled in Settings since) and to an
