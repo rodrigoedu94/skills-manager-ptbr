@@ -596,7 +596,7 @@
     "gitDesc": "Informe a URL de um repositório Git público ou privado. Para repositórios privados, garanta que as chaves SSH estejam configuradas.",
     "repoUrl": "URL do Repositório",
     "repoUrlPlaceholder": "https://github.com/usuario/repo.git ou git@github.com...",
-    "knownRepos": "Escolha mais de um repositório do qual você já instalou",
+    "knownRepos": "Escolha mais skills de um repositório que você já usou",
     "gitAlreadyInstalled": "\"{{name}}\" já está instalada. Reinstalar irá atualizá-la.",
     "onlyThisContributor": "Somente este contribuidor",
     "installClone": "Clonar e Pré-visualizar",
@@ -1226,7 +1226,7 @@
   },
   "sharedFolder": {
     "title": "Remover também de outros agentes?",
-    "message": "Estes agentes leem a mesma pasta e também a perderão: {{agents}}.",
+    "message": "Estes agentes leem a mesma pasta e também perderão as skills selecionadas: {{agents}}.",
     "confirm": "Remover de todos"
   },
   "editedCopy": {

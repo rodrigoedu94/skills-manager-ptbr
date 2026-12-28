@@ -1674,30 +1674,162 @@ fn resolve_skill_references(
     Ok(skills)
 }
 
-/// The recorded pairs this run leaves alone (deploy) or takes away (undeploy).
-/// A deploy leaves alone what is really there (`deployed_records`) in the mode
-/// the `sync_mode` setting asks for (#654): a folder deleted by hand, or left
-/// where the agent no longer reads it (#718), is written again and counted.
-fn existing_pairs(
+type DeploymentPairs = std::collections::HashSet<(String, String)>;
+
+fn deployed_pairs(
     store: &SkillStore,
     records: &[app_lib::core::skill_store::SkillTargetRecord],
-    deploy: bool,
-) -> anyhow::Result<std::collections::HashSet<(String, String)>> {
-    let configured_mode = store.get_setting("sync_mode")?;
-    let mut records = records.to_vec();
-    if deploy {
-        records = scenario_service::deployed_records(store, records).map_err(map_app_err)?;
-        records.retain(|target| {
-            scenario_service::recorded_mode_satisfies(
-                &target.mode,
-                sync_engine::sync_mode_for_tool(&target.tool, configured_mode.as_deref()),
-            )
-        });
-    }
-    Ok(records
+    skill_ids: &[String],
+    agents: &[String],
+) -> anyhow::Result<DeploymentPairs> {
+    let requested = records
+        .iter()
+        .filter(|row| skill_ids.contains(&row.skill_id) && agents.contains(&row.tool))
+        .cloned()
+        .collect();
+    Ok(scenario_service::deployed_records(store, requested)
+        .map_err(map_app_err)?
         .into_iter()
-        .map(|target| (target.skill_id, target.tool))
+        .map(|row| (row.skill_id, row.tool))
         .collect())
+}
+
+// Batch preflight checks conflicts but returns no plan. Mirror apply_add's
+// current-target and edited-copy skips using the recorded path, including aliases.
+fn preview_writes(
+    store: &SkillStore,
+    records: &[app_lib::core::skill_store::SkillTargetRecord],
+    skill_ids: &[String],
+    agents: &[String],
+) -> anyhow::Result<usize> {
+    scenario_service::preflight_add_skills_to_tools(store, skill_ids, agents).map_err(map_app_err)?;
+    let deployed = deployed_pairs(store, records, skill_ids, agents)?;
+    let configured = store.get_setting("sync_mode")?;
+    let mut writes = skill_ids.len() * agents.len();
+    for row in records {
+        if !deployed.contains(&(row.skill_id.clone(), row.tool.clone())) {
+            continue;
+        }
+        let skill = store.get_skill_by_id(&row.skill_id)?.context("skill missing")?;
+        let source = Path::new(&skill.central_path);
+        let target = Path::new(&row.target_path);
+        let desired = sync_engine::sync_mode_for_tool(&row.tool, configured.as_deref());
+        let mode = if row.mode == "copy" {
+            sync_engine::SyncMode::Copy
+        } else {
+            desired
+        };
+        let current = scenario_service::recorded_mode_satisfies(&row.mode, desired)
+            && sync_engine::is_target_current(
+                source, target, mode, row.source_hash.as_deref(), skill.content_hash.as_deref(),
+            );
+        if current || inspect_deployed_copy(row, records, Some(source))? {
+            writes -= 1;
+        }
+    }
+    Ok(writes)
+}
+
+fn inspect_deployed_copy(
+    target: &app_lib::core::skill_store::SkillTargetRecord,
+    records: &[app_lib::core::skill_store::SkillTargetRecord],
+    source: Option<&Path>,
+) -> anyhow::Result<bool> {
+    // The status view trusts unreadable records. Deployment must verify
+    // the path even for links, which is_edited_copy skips.
+    std::fs::symlink_metadata(&target.target_path)
+        .with_context(|| format!("cannot inspect {}", target.target_path))?;
+    let rows: Vec<_> = records
+        .iter()
+        .filter(|row| row.target_path == target.target_path)
+        .collect();
+    sync_engine::is_edited_copy(
+        Path::new(&target.target_path),
+        &target.mode,
+        source,
+        &scenario_service::recorded_hashes(&rows),
+    )
+}
+
+fn run_deployment_batch(
+    store: &SkillStore,
+    skill_ids: &[String],
+    agents: &[String],
+    previous: &[app_lib::core::skill_store::SkillTargetRecord],
+    deploy: bool,
+    dry_run: bool,
+    force: bool,
+    preset: Option<&app_lib::core::skill_store::ScenarioRecord>,
+) -> anyhow::Result<(usize, Vec<String>)> {
+    if dry_run && deploy {
+        return Ok((preview_writes(store, previous, skill_ids, agents)?, Vec::new()));
+    }
+    let mut changed = DeploymentPairs::new();
+    let written = if deploy {
+        let written = scenario_service::add_skills_to_tools(store, skill_ids, agents)
+            .map_err(map_app_err)?;
+        for (skill, agent, result) in &written {
+            if result.is_ok() {
+                changed.insert((skill.clone(), agent.clone()));
+            }
+        }
+        written
+    } else {
+        for row in previous {
+            if skill_ids.contains(&row.skill_id) && agents.contains(&row.tool) {
+                changed.insert((row.skill_id.clone(), row.tool.clone()));
+            }
+        }
+        if dry_run {
+            if !force {
+                scenario_service::refuse_edited_copies(store, skill_ids, agents)
+                    .map_err(undeploy_refused)?;
+            }
+            return Ok((changed.len(), Vec::new()));
+        }
+        let mode = if force {
+            scenario_service::BatchApplyMode::ForceRemove
+        } else {
+            scenario_service::BatchApplyMode::Remove
+        };
+        scenario_service::apply_skills_to_tools(store, skill_ids, agents, mode)
+            .map_err(undeploy_refused)?;
+        Vec::new()
+    };
+    let verification = verify_deployment_state(
+        store, skill_ids, agents, deploy, previous, force, &written,
+    )?;
+    let action = match (deploy, preset.is_some()) {
+        (true, false) => "deploy",
+        (false, false) => "undeploy",
+        (true, true) => "deploy_preset",
+        (false, true) => "undeploy_preset",
+    };
+    changed.retain(|pair| verification.succeeded.contains(pair));
+    for skill_id in skill_ids {
+        let skill = store.get_skill_by_id(skill_id)?.context("skill missing")?;
+        for agent in agents {
+            if !changed.contains(&(skill_id.clone(), agent.clone())) {
+                continue;
+            }
+            let mut audit = AuditDraft::new(action)
+                .skill(skill.id.clone(), skill.name.clone())
+                .tool(agent.clone());
+            if let Some(preset) = preset {
+                audit = audit.detail(format!("preset={} ({})", preset.name, preset.id));
+            }
+            store.log_audit(audit.ok());
+        }
+    }
+    if !verification.failures.is_empty() {
+        bail!(
+            "deployment incomplete: {} pair(s) verified, {} verification issue(s): {}",
+            verification.succeeded.len(),
+            verification.failures.len(),
+            verification.failures.join("; ")
+        );
+    }
+    Ok((changed.len(), verification.preserved))
 }
 
 fn undeploy_skills(
@@ -1800,80 +1932,9 @@ fn run_skill_deployment(
         select_agent_keys_for_removal(store, requested_agents, &skill_ids, &existing_targets)?
     };
     let pair_count = skills.len() * agent_keys.len();
-    let existing = existing_pairs(store, &existing_targets, deploy)?;
-    let changed: std::collections::HashSet<(String, String)> = skills
-        .iter()
-        .flat_map(|skill| {
-            agent_keys
-                .iter()
-                .map(move |agent| (skill.id.clone(), agent.clone()))
-        })
-        .filter(|pair| {
-            let present = existing.contains(pair);
-            if deploy {
-                !present
-            } else {
-                present
-            }
-        })
-        .collect();
-    let changed_pairs = changed.len();
-
-    let mut preserved: Vec<String> = Vec::new();
-    if dry_run && deploy {
-        scenario_service::preflight_add_skills_to_tools(store, &skill_ids, &agent_keys)
-            .map_err(map_app_err)?;
-    } else if dry_run && !force {
-        scenario_service::refuse_edited_copies(store, &skill_ids, &agent_keys)
-            .map_err(undeploy_refused)?;
-    } else if !dry_run {
-        let written = if deploy {
-            scenario_service::add_skills_to_tools(store, &skill_ids, &agent_keys)
-        } else {
-            let mode = if force {
-                scenario_service::BatchApplyMode::ForceRemove
-            } else {
-                scenario_service::BatchApplyMode::Remove
-            };
-            scenario_service::apply_skills_to_tools(store, &skill_ids, &agent_keys, mode)
-                .map(|_| Vec::new())
-        }
-        .map_err(if deploy { map_app_err } else { undeploy_refused })?;
-        let verification = verify_deployment_state(
-            store,
-            &skill_ids,
-            &agent_keys,
-            deploy,
-            &existing_targets,
-            force,
-            &written,
-        )?;
-        for skill in &skills {
-            for agent in &agent_keys {
-                if verification
-                    .succeeded
-                    .contains(&(skill.id.clone(), agent.clone()))
-                    && changed.contains(&(skill.id.clone(), agent.clone()))
-                {
-                    store.log_audit(
-                        AuditDraft::new(if deploy { "deploy" } else { "undeploy" })
-                            .skill(skill.id.clone(), skill.name.clone())
-                            .tool(agent.clone())
-                            .ok(),
-                    );
-                }
-            }
-        }
-        preserved = verification.preserved.clone();
-        if !verification.failures.is_empty() {
-            bail!(
-                "deployment incomplete: {} pair(s) verified, {} verification issue(s): {}",
-                verification.succeeded.len(),
-                verification.failures.len(),
-                verification.failures.join("; ")
-            );
-        }
-    }
+    let (changed_pairs, preserved) = run_deployment_batch(
+        store, &skill_ids, &agent_keys, &existing_targets, deploy, dry_run, force, None,
+    )?;
 
     Ok(SkillDeploymentReport {
         ok: true,
@@ -1898,6 +1959,11 @@ fn verify_deployment_state(
     written: &[scenario_service::WrittenPair],
 ) -> anyhow::Result<DeploymentVerification> {
     let current_targets = store.get_all_targets()?;
+    let deployed_set = if deployed {
+        deployed_pairs(store, &current_targets, skill_ids, agent_keys)?
+    } else {
+        DeploymentPairs::new()
+    };
     let mut failures = Vec::new();
     let mut preserved = Vec::new();
     let mut succeeded = std::collections::HashSet::new();
@@ -1918,36 +1984,26 @@ fn verify_deployment_state(
                 }
                 match current.filter(|target| target.status == "ok") {
                     Some(target) => {
-                        // By physical location, not spelling: the agent may
-                        // reach the recorded folder through an alias (LIN-790).
-                        if scenario_service::deployed_records(store, vec![target.clone()])
-                            .map_err(map_app_err)?
-                            .is_empty()
-                        {
+                        let pair = (skill_id.clone(), agent_key.clone());
+                        if !deployed_set.contains(&pair) {
                             failures.push(format!(
                                 "{skill_id}@{agent_key}: target is not where the agent reads skills ({})",
                                 target.target_path
                             ));
-                        } else {
-                            succeeded.insert((skill_id.clone(), agent_key.clone()));
-                            // A deploy leaves an edited copy as it is, which
-                            // may be an old version: say so.
-                            let rows: Vec<_> = current_targets
-                                .iter()
-                                .filter(|row| row.target_path == target.target_path)
-                                .collect();
-                            if !preserved.contains(&target.target_path)
-                                && sync_engine::is_edited_copy(
-                                    Path::new(&target.target_path),
-                                    &target.mode,
-                                    scenario_service::library_source(store, skill_id).as_deref(),
-                                    &scenario_service::recorded_hashes(&rows),
-                                )
-                                .unwrap_or(true)
-                            {
+                            continue;
+                        }
+                        let source = scenario_service::library_source(store, skill_id);
+                        match inspect_deployed_copy(target, &current_targets, source.as_deref()) {
+                            Ok(true) if !preserved.contains(&target.target_path) => {
                                 preserved.push(target.target_path.clone());
                             }
+                            Ok(_) => {}
+                            Err(error) => {
+                                failures.push(format!("{skill_id}@{agent_key}: {error:#}"));
+                                continue;
+                            }
                         }
+                        succeeded.insert(pair);
                         // A deployment moved to the agent's new directory
                         // leaves the old one on disk: it may hold edits, and
                         // nothing proves it is still ours to delete (#718).
@@ -3741,88 +3797,9 @@ fn run_preset_deployment(
         bail!("no enabled, installed coding agents found");
     }
     let pair_count = skill_ids.len() * agent_keys.len();
-    let existing = existing_pairs(store, &existing_targets, deploy)?;
-    let changed: std::collections::HashSet<(String, String)> = skill_ids
-        .iter()
-        .flat_map(|skill_id| {
-            agent_keys
-                .iter()
-                .map(move |agent| (skill_id.clone(), agent.clone()))
-        })
-        .filter(|pair| {
-            let present = existing.contains(pair);
-            if deploy {
-                !present
-            } else {
-                present
-            }
-        })
-        .collect();
-    let changed_pairs = changed.len();
-
-    let mut preserved: Vec<String> = Vec::new();
-    if dry_run && deploy {
-        scenario_service::preflight_add_skills_to_tools(store, &skill_ids, &agent_keys)
-            .map_err(map_app_err)?;
-    } else if dry_run && !force {
-        scenario_service::refuse_edited_copies(store, &skill_ids, &agent_keys)
-            .map_err(undeploy_refused)?;
-    } else if !dry_run {
-        let written = if deploy {
-            scenario_service::add_skills_to_tools(store, &skill_ids, &agent_keys)
-        } else {
-            let mode = if force {
-                scenario_service::BatchApplyMode::ForceRemove
-            } else {
-                scenario_service::BatchApplyMode::Remove
-            };
-            scenario_service::apply_skills_to_tools(store, &skill_ids, &agent_keys, mode)
-                .map(|_| Vec::new())
-        }
-        .map_err(if deploy { map_app_err } else { undeploy_refused })?;
-        let verification = verify_deployment_state(
-            store,
-            &skill_ids,
-            &agent_keys,
-            deploy,
-            &existing_targets,
-            force,
-            &written,
-        )?;
-        for skill_id in &skill_ids {
-            let skill = store
-                .get_skill_by_id(skill_id)?
-                .ok_or_else(|| anyhow!("skill missing"))?;
-            for agent in &agent_keys {
-                if verification
-                    .succeeded
-                    .contains(&(skill.id.clone(), agent.clone()))
-                    && changed.contains(&(skill.id.clone(), agent.clone()))
-                {
-                    store.log_audit(
-                        AuditDraft::new(if deploy {
-                            "deploy_preset"
-                        } else {
-                            "undeploy_preset"
-                        })
-                        .skill(skill.id.clone(), skill.name.clone())
-                        .tool(agent.clone())
-                        .detail(format!("preset={} ({})", preset.name, preset.id))
-                        .ok(),
-                    );
-                }
-            }
-        }
-        preserved = verification.preserved.clone();
-        if !verification.failures.is_empty() {
-            bail!(
-                "deployment incomplete: {} pair(s) verified, {} verification issue(s): {}",
-                verification.succeeded.len(),
-                verification.failures.len(),
-                verification.failures.join("; ")
-            );
-        }
-    }
+    let (changed_pairs, preserved) = run_deployment_batch(
+        store, &skill_ids, &agent_keys, &existing_targets, deploy, dry_run, force, Some(&preset),
+    )?;
 
     Ok(PresetDeploymentReport {
         ok: true,
@@ -5877,6 +5854,102 @@ mod tests {
     }
 
     #[test]
+    fn deploy_rejects_a_record_when_its_parent_cannot_be_inspected() {
+        let tmp = tempdir().unwrap();
+        let (store, root) = sync_mode_fixture(tmp.path(), "copy");
+        let agents = ["test_agent".to_string()];
+        run_skill_deployment(&store, &["demo".into()], &agents, true, false, false).unwrap();
+        let mut row = store.get_all_targets().unwrap().remove(0);
+        // NUL forces a stat error on every OS, even under an elevated CI account.
+        let inaccessible = root.join("invalid\0parent");
+        point_test_agent_at(&store, &inaccessible);
+        row.target_path = inaccessible.join("demo").to_string_lossy().into_owned();
+        store.insert_target(&row).unwrap();
+        assert!(sync_engine::classify_target(Path::new(&row.target_path), None).is_err());
+        assert_eq!(scenario_service::deployed_records(&store, vec![row]).unwrap().len(), 1);
+
+        let result = verify_deployment_state(
+            &store, &["skill-demo".into()], &agents, true, &[], false, &[],
+        ).unwrap();
+        assert!(result.succeeded.is_empty());
+        assert_eq!(result.failures.len(), 1);
+    }
+
+    fn alias_agent_folder(store: &SkillStore, root: &Path, alias: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root, alias).unwrap();
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([alias, root])
+            .status()
+            .unwrap()
+            .success());
+        point_test_agent_at(store, alias);
+    }
+
+    #[test]
+    fn deploy_counts_a_rewrite_without_a_recorded_hash_but_preserves_edits() {
+        let tmp = tempdir().unwrap();
+        let (store, root) = sync_mode_fixture(tmp.path(), "copy");
+        let deploy = |dry_run| {
+            run_skill_deployment(
+                &store, &["demo".into()], &["test_agent".into()], true, dry_run, false,
+            )
+            .unwrap()
+            .changed_pairs
+        };
+        assert_eq!(deploy(false), 1);
+        let clear_hash = || {
+            let mut row = store.get_all_targets().unwrap().remove(0);
+            row.source_hash = None;
+            store.insert_target(&row).unwrap();
+        };
+        clear_hash();
+        assert_eq!((deploy(true), deploy(false)), (1, 1));
+        clear_hash();
+        fs::write(root.join("demo/notes.md"), "local edit").unwrap();
+        assert_eq!((deploy(true), deploy(false)), (0, 0));
+        assert_eq!(fs::read_to_string(root.join("demo/notes.md")).unwrap(), "local edit");
+    }
+
+    #[test]
+    fn deploy_counts_and_audits_copy_updates_through_an_alias() {
+        for preset in [false, true] {
+            let tmp = tempdir().unwrap();
+            let (store, root) = two_preset_fixture(tmp.path(), &["skill-demo"], &[]);
+            let deploy = |dry_run| {
+                let agents = ["test_agent".to_string()];
+                if preset {
+                    run_preset_deployment(&store, "Demo", &agents, true, dry_run, false)
+                        .unwrap().changed_pairs
+                } else {
+                    run_skill_deployment(&store, &["demo".into()], &agents, true, dry_run, false)
+                        .unwrap().changed_pairs
+                }
+            };
+            assert_eq!(deploy(false), 1);
+            alias_agent_folder(&store, &root, &tmp.path().join("alias"));
+            let mut skill = store.get_skill_by_id("skill-demo").unwrap().unwrap();
+            let source = Path::new(&skill.central_path);
+            fs::write(source.join("revision.md"), "v2").unwrap();
+            skill.content_hash = Some(installer::hash_local_source(source).unwrap());
+            store.upsert_skill(&skill).unwrap();
+            let before = store.list_audit(None).unwrap().len();
+            let target = root.join("demo/revision.md");
+            let predicted = deploy(true);
+            assert!(!target.exists());
+            assert_eq!(store.list_audit(None).unwrap().len(), before);
+            let actual = deploy(false);
+            assert_eq!(fs::read_to_string(target).unwrap(), "v2");
+            assert_eq!((predicted, actual), (1, 1));
+            assert_eq!(deploy(true), 0);
+            assert_eq!(deploy(false), 0);
+            assert_eq!(store.list_audit(None).unwrap().len(), before + 1);
+        }
+    }
+
+    #[test]
     fn redeploy_through_an_alias_of_the_agent_folder_succeeds() {
         let tmp = tempdir().unwrap();
         let (store, root) = sync_mode_fixture(tmp.path(), "copy");
@@ -5891,18 +5964,7 @@ mod tests {
             )
         };
         deploy().unwrap();
-
-        let alias = tmp.path().join("alias");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&root, &alias).unwrap();
-        #[cfg(windows)]
-        assert!(std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .args([&alias, &root])
-            .status()
-            .unwrap()
-            .success());
-        point_test_agent_at(&store, &alias);
+        alias_agent_folder(&store, &root, &tmp.path().join("alias"));
         fs::remove_dir_all(root.join("demo")).unwrap();
 
         assert_eq!(deploy().unwrap().changed_pairs, 1);
@@ -5993,7 +6055,7 @@ mod tests {
                 source_revision: None,
                 remote_revision: None,
                 central_path: source.to_string_lossy().to_string(),
-                content_hash: None,
+                content_hash: Some(installer::hash_local_source(&source).unwrap()),
                 enabled: true,
                 created_at: 1,
                 updated_at: 1,
